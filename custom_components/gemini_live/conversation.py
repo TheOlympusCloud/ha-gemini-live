@@ -25,6 +25,7 @@ from .const import (
     CONF_ENABLE_SOUND_RESPONSES,
     CONF_MODEL,
     CONF_PROVIDER,
+    CONF_RESPONSE_TIMEOUT,
     CONF_SEARCH_GROUNDING,
     CONF_SYSTEM_INSTRUCTION,
     CONF_THINKING_LEVEL,
@@ -35,6 +36,7 @@ from .const import (
     CONF_SPEECH_LANGUAGE,
     CONF_USE_EXTENDED_VOICES,
     DEFAULT_AFFECTIVE_DIALOG,
+    DEFAULT_RESPONSE_TIMEOUT,
     DEFAULT_SYSTEM_INSTRUCTION,
     DEFAULT_THINKING_LEVEL,
     DEFAULT_ENCOURAGE_WEB_SEARCH,
@@ -378,7 +380,9 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                 _clear_api_issues(self.hass, self.entry, self.integration_domain)
                 await session.send_text(user_text)
 
-                async with asyncio.timeout(30):
+                async with asyncio.timeout(
+                    float(config.get(CONF_RESPONSE_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT))
+                ):
                     async for response in session.receive():
                         if response.tool_calls:
                             function_responses = []

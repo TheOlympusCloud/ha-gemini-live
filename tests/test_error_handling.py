@@ -8,6 +8,7 @@ from google.genai.errors import APIError
 from websockets.exceptions import ConnectionClosedOK
 from websockets.frames import Close
 
+from gemini_live.const import CONF_RESPONSE_TIMEOUT
 from gemini_live.conversation import GeminiLiveConversationAgent
 from gemini_live.live import LiveEvent
 from gemini_live.stt import (
@@ -30,6 +31,7 @@ from test_stt_barge_in import (
     MicStream,
     ScriptedClient,
     ScriptedSession,
+    SilentSession,
     _bind_client,
     _make_entity,
     _metadata,
@@ -296,3 +298,38 @@ async def test_text_normal_close_keeps_partial_response_and_clears_repair(
     assert client.close_count == 1
     assert not manager._connections
     assert not any(record.exc_info for record in caplog.records)
+
+
+async def test_text_path_waits_the_configured_response_timeout(caplog):
+    hass = FakeHass()
+    stt, manager, _ = _make_entity(
+        hass,
+        {"api_key": "k", "model": "m", "voice": "v", CONF_RESPONSE_TIMEOUT: 0.2},
+        GeminiLiveSTT,
+    )
+    agent = GeminiLiveConversationAgent(hass, stt.entry)
+
+    class UnansweredTextSession(SilentSession):
+        async def send_text(self, _text):
+            pass
+
+    _bind_client(agent, ScriptedClient(UnansweredTextSession(support_barge_in=False)))
+
+    async def llm_api(_context):
+        return None, [], "instruction"
+
+    agent._async_get_llm_api = llm_api
+    started = asyncio.get_running_loop().time()
+    try:
+        async with asyncio.timeout(5):
+            result = await agent._async_process_text_live(
+                "hello",
+                SimpleNamespace(as_llm_context=lambda _: None),
+                "conversation-1",
+            )
+    finally:
+        await manager.async_close_all()
+
+    assert result is None
+    assert asyncio.get_running_loop().time() - started >= 0.2
+    assert "text path timed out" in caplog.text

@@ -2,6 +2,18 @@
 
 All notable changes to Gemini Live for Home Assistant are documented here.
 
+## 1.0.14.1
+
+- Fixed Gemini tools with a free-form object parameter (for example a service
+  call's `data` or an automation's `config`) receiving `{"json": "<text>"}`
+  instead of the object. The JSON text is now decoded before the tool runs, at
+  any depth; text that is not a JSON object is passed on unchanged.
+- Fixed the Gemini session failing to open when a tool's string parameter lists
+  `null` among its allowed values; `null` is now declared as nullable.
+- Fixed typed conversations giving up after a fixed 30 seconds; they now wait
+  for the configured response timeout, so requests with several tool calls can
+  finish.
+
 ## 1.0.14
 
 - Added **Amazon Nova (Bedrock)** as an Assist provider. Nova 2.5 Sonic is the

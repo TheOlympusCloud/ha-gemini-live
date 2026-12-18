@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import json
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
@@ -130,6 +131,7 @@ class _GeminiConnect:
             config=session_config,
         )
         self._support_barge_in = config.support_barge_in
+        self._tool_parameters = {tool.name: tool.parameters for tool in config.tools}
         self._gemini_4_thinking = (
             config.model == GEMINI_4_LIVE_MODEL and "thinking_config" in session_config
         )
@@ -144,6 +146,7 @@ class _GeminiConnect:
             support_barge_in=self._support_barge_in,
             extended_thinking=self._extended_thinking,
             gemini_4_thinking=self._gemini_4_thinking,
+            tool_parameters=self._tool_parameters,
         )
         return self._session
 
@@ -160,8 +163,10 @@ class GeminiLiveSession:
         support_barge_in: bool = False,
         extended_thinking: bool = False,
         gemini_4_thinking: bool = False,
+        tool_parameters: dict[str, dict[str, Any] | None] | None = None,
     ) -> None:
         self._session = session
+        self._tool_parameters = tool_parameters or {}
         self._support_barge_in = support_barge_in
         self._extended_thinking = extended_thinking
         self._gemini_4_thinking = gemini_4_thinking
@@ -261,7 +266,12 @@ class GeminiLiveSession:
                             LiveToolCall(
                                 name=call.name or "",
                                 call_id=call.id,
-                                arguments=_escape_decode(call.args or {}),
+                                arguments=_escape_decode(
+                                    _unwrap_json(
+                                        call.args or {},
+                                        self._tool_parameters.get(call.name),
+                                    )
+                                ),
                             )
                             for call in response.tool_call.function_calls or []
                         ]
@@ -461,6 +471,33 @@ def _gemini_schema(schema: dict[str, Any]) -> dict[str, Any]:
         result["properties"] = {"json": {"type": "STRING"}}
         result["required"] = []
     return result
+
+
+def _unwrap_json(value: Any, schema: Any) -> Any:
+    """Undo the {"json": "<text>"} wrapper _gemini_schema gives free-form objects."""
+    if not isinstance(schema, dict):
+        return value
+    if subschemas := schema.get("allOf"):
+        return _unwrap_json(
+            value, next((item for item in subschemas if "type" in item), subschemas[0])
+        )
+    schema_type = str(schema.get("type", "")).lower()
+    if schema_type == "array" and isinstance(value, list):
+        return [_unwrap_json(item, schema.get("items")) for item in value]
+    if schema_type != "object" or not isinstance(value, dict):
+        return value
+    if properties := schema.get("properties"):
+        return {
+            key: _unwrap_json(item, properties.get(key)) for key, item in value.items()
+        }
+    if list(value) != ["json"] or not isinstance(value["json"], str):
+        return value
+    try:
+        # strict=False: models often put raw newlines inside JSON strings.
+        decoded = json.loads(value["json"], strict=False)
+    except ValueError:
+        return value
+    return decoded if isinstance(decoded, dict) else value
 
 
 def _camel_to_snake(name: str) -> str:

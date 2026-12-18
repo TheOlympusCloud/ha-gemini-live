@@ -656,3 +656,90 @@ def test_gemini_schema_moves_null_out_of_string_enum():
     ]
     assert schema.enum == ["user", "integration"]
     assert schema.nullable
+
+
+_FREE_FORM = {"type": "object", "additionalProperties": True}
+
+
+async def _tool_call_arguments(parameters, args):
+    function_call = SimpleNamespace(name="tool", id="call-1", args=args)
+    response = _sdk_response()
+    response.tool_call = SimpleNamespace(function_calls=[function_call])
+    sdk_session = _FakeSDKSession([response])
+    client = GeminiLiveClient(_FakeSDKClient(sdk_session))
+    config = _make_config(tools=[LiveTool("tool", "d", parameters)])
+    async with client.connect(config) as session:
+        events = await _collect(session)
+    return events[0].tool_calls[0].arguments
+
+
+@pytest.mark.parametrize(
+    ("parameters", "args", "expected"),
+    [
+        (
+            {
+                "type": "object",
+                "properties": {"name": {"type": "string"}, "arguments": _FREE_FORM},
+            },
+            {"name": "x", "arguments": {"json": '{"a": {"b": 1}}'}},
+            {"name": "x", "arguments": {"a": {"b": 1}}},
+        ),
+        (
+            {"type": "object", "properties": {"config": _FREE_FORM}},
+            {"config": {"json": '{"alias": "Test", "triggers": []}'}},
+            {"config": {"alias": "Test", "triggers": []}},
+        ),
+        (
+            _FREE_FORM,
+            {"json": '{"a": 1}'},
+            {"a": 1},
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"items": {"type": "array", "items": _FREE_FORM}},
+            },
+            {"items": [{"json": '{"a": 1}'}, {"json": '{"b": 2}'}]},
+            {"items": [{"a": 1}, {"b": 2}]},
+        ),
+        (
+            {"allOf": [{"type": "object", "properties": {"data": _FREE_FORM}}]},
+            {"data": {"json": '{"brightness": 50}'}},
+            {"data": {"brightness": 50}},
+        ),
+    ],
+)
+async def test_gemini_unwraps_free_form_object_arguments(parameters, args, expected):
+    assert await _tool_call_arguments(parameters, args) == expected
+
+
+async def test_gemini_unwrapped_json_keeps_its_escaped_quotes():
+    parameters = {"type": "object", "properties": {"data": _FREE_FORM}}
+    template = '{{ states(\\"sensor.x\\") }}'
+
+    arguments = await _tool_call_arguments(
+        parameters, {"data": {"json": '{"value": "' + template + '"}'}}
+    )
+
+    assert arguments == {"data": {"value": '{{ states("sensor.x") }}'}}
+
+
+@pytest.mark.parametrize(
+    ("parameters", "args"),
+    [
+        (
+            {"type": "object", "properties": {"arguments": _FREE_FORM}},
+            {"arguments": {"json": "not json"}},
+        ),
+        (
+            {"type": "object", "properties": {"arguments": _FREE_FORM}},
+            {"arguments": {"json": "[1, 2]"}},
+        ),
+        (
+            {"type": "object", "properties": {"json": {"type": "string"}}},
+            {"json": '{"a": 1}'},
+        ),
+    ],
+)
+async def test_gemini_keeps_arguments_that_are_not_a_json_wrapper(parameters, args):
+    assert await _tool_call_arguments(parameters, args) == args

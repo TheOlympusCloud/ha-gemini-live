@@ -121,7 +121,7 @@ class FakeConfig:
 class FakeIssueRegistry:
     """No-op issue registry so HA never constructs a real one."""
 
-    def async_delete(self, _domain: str, _issue_id: str) -> None:
+    def async_delete(self, _domain: str, _issue_id: str, **_kwargs: Any) -> None:
         return None
 
 

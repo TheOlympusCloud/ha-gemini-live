@@ -632,3 +632,27 @@ async def test_barge_in_listener_waits_after_normal_completion_and_can_be_cancel
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
     assert task.cancelled()
+
+
+def test_gemini_schema_moves_null_out_of_string_enum():
+    tool = LiveTool(
+        "t",
+        "d",
+        {
+            "type": "object",
+            "properties": {
+                "disabled_by": {
+                    "type": "string",
+                    "enum": ["user", "integration", None],
+                }
+            },
+        },
+    )
+
+    config = types.LiveConnectConfig(**_gemini_config(_make_config(tools=[tool])))
+
+    schema = config.tools[0].function_declarations[0].parameters.properties[
+        "disabled_by"
+    ]
+    assert schema.enum == ["user", "integration"]
+    assert schema.nullable

@@ -451,9 +451,12 @@ def _gemini_schema(schema: dict[str, Any]) -> dict[str, Any]:
             value = {name: _gemini_schema(item) for name, item in value.items()}
         result[key] = value
 
-    if result.get("enum") and result.get("type") != "STRING":
+    if enum := result.get("enum"):
+        if None in enum:
+            # Gemini enums hold strings only; null is expressed as nullable.
+            result["nullable"] = True
         result["type"] = "STRING"
-        result["enum"] = [str(item) for item in result["enum"]]
+        result["enum"] = [str(item) for item in enum if item is not None]
     if result.get("type") == "OBJECT" and not result.get("properties"):
         result["properties"] = {"json": {"type": "STRING"}}
         result["required"] = []

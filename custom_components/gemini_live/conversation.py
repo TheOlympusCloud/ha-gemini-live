@@ -17,6 +17,7 @@ from homeassistant.helpers.intent import IntentResponse
 
 from .gemini import GeminiLiveClient, async_create_gemini_client
 from .live import LiveConfig, LiveTool, LiveToolResponse
+from .meter import BudgetExceeded
 from .const import (
     CONF_API_KEY,
     CONF_AWS_SECRET_ACCESS_KEY,
@@ -45,8 +46,8 @@ from .const import (
     DEFAULT_TRANSCRIBE_GPT,
     DEFAULT_SEARCH_GROUNDING,
     DOMAIN,
-    GEMINI_4_DEFAULT_THINKING_LEVEL,
-    GEMINI_4_LIVE_MODEL,
+    MINIMAL_THINKING_LEVEL,
+    MINIMAL_THINKING_MODELS,
     GEMINI_LIVE_TTS_PLACEHOLDER,
     GEMINI_SESSION_MANAGER_KEY,
     GEMINI_TURN_STORE_KEY,
@@ -56,6 +57,7 @@ from .const import (
     PROVIDER_NOVA,
     PROVIDER_OPENAI,
     PROVIDER_QWEN,
+    PROVIDER_QWEN_CN,
     PROVIDER_ELEVENLABS,
     CONF_ELEVENLABS_AGENT_ID,
     CONF_TRANSCRIBE_ELEVENLABS,
@@ -64,6 +66,7 @@ from .const import (
     ELEVENLABS_SUPPORTED_LANGUAGES,
     ELEVENLABS_SYSTEM_INSTRUCTION,
     CONF_TRANSCRIBE_QWEN,
+    QWEN_CN_REALTIME_URL,
     QWEN_SUPPORTED_LANGUAGES,
     SUPPORTED_LANGUAGES,
 )
@@ -86,9 +89,10 @@ from .openai import OpenAIRealtimeClient
 from .nova import NovaBedrockClient
 from .qwen import QwenRealtimeClient
 from .elevenlabs import ElevenLabsAgentsClient
+from .device import entry_device_info
 from .runtime import AudioStream, new_conversation_id
 from .sounds import PLAY_SOUND_TOOL_NAME, async_sound_response
-from .utils import pcm_to_wav, resample_24k_to_16k
+from .utils import PCMStreamResampler, pcm_to_wav
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -104,6 +108,7 @@ async def async_setup_entry(
     entity_class = {
         PROVIDER_OPENAI: GPTRealtimeConversationAgent,
         PROVIDER_QWEN: QwenRealtimeConversationAgent,
+        PROVIDER_QWEN_CN: QwenChinaConversationAgent,
         PROVIDER_NOVA: NovaBedrockConversationAgent,
         PROVIDER_ELEVENLABS: ElevenLabsAgentsConversationAgent,
     }.get(provider, GeminiLiveConversationAgent)
@@ -115,6 +120,8 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
 
     _attr_supported_features = conversation.ConversationEntityFeature.CONTROL
     _attr_supports_streaming = True
+    _attr_has_entity_name = True
+    _attr_translation_key = "live_conversation"
     integration_domain = DOMAIN
     integration_name = "Live Model"
     conversation_event = "live_model_conversation_entry"
@@ -133,8 +140,8 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         """Initialize the agent."""
         self.hass = hass
         self.entry = entry
-        self._name = self.integration_name
-        self._unique_id = f"{entry.entry_id}_conversation"
+        self._attr_device_info = entry_device_info(entry, self.integration_name)
+        self._attr_unique_id = f"{entry.entry_id}_conversation"
 
     async def _async_create_client(self, api_key: str) -> Any:
         """Create the selected provider adapter."""
@@ -145,16 +152,6 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         if assistant_text == self.tts_placeholder:
             return f"{self.tts_placeholder} {uuid4().hex[:8]}"
         return assistant_text
-
-    @property
-    def name(self) -> str:
-        """Return the name of the entity."""
-        return self._name
-
-    @property
-    def unique_id(self) -> str:
-        """Return a unique ID."""
-        return self._unique_id
 
     @property
     def supported_features(self) -> conversation.ConversationEntityFeature:
@@ -344,14 +341,15 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
             ),
             thinking_level=config.get(
                 CONF_THINKING_LEVEL,
-                GEMINI_4_DEFAULT_THINKING_LEVEL
-                if model == GEMINI_4_LIVE_MODEL
+                MINIMAL_THINKING_LEVEL
+                if model in MINIMAL_THINKING_MODELS
                 else DEFAULT_THINKING_LEVEL,
             ),
         )
 
         text_response_parts: list[str] = []
-        audio_response_chunks: list[bytes] = []
+        audio_response_chunk_count = 0
+        resampler = None
         resampled_pcm_chunks: list[bytes] = []
         wav_data = b""
         sound_selected = False
@@ -380,10 +378,13 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                 _clear_api_issues(self.hass, self.entry, self.integration_domain)
                 await session.send_text(user_text)
 
-                async with asyncio.timeout(
-                    float(config.get(CONF_RESPONSE_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT))
-                ):
+                timeout = float(
+                    config.get(CONF_RESPONSE_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT)
+                )
+                loop = asyncio.get_running_loop()
+                async with asyncio.timeout(timeout) as inactivity:
                     async for response in session.receive():
+                        inactivity.reschedule(loop.time() + timeout)
                         if response.tool_calls:
                             function_responses = []
                             for call in response.tool_calls:
@@ -469,13 +470,16 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                         if response.text and not sound_selected:
                             text_response_parts.append(response.text)
                         if response.audio and not sound_selected:
-                            audio_response_chunks.append(response.audio)
+                            audio_response_chunk_count += 1
+                            # Cache the native WAV until the playback rate is known.
+                            if resampler is None:
+                                resampler = PCMStreamResampler(
+                                    response.audio_sample_rate or 24000
+                                )
                             resampled_pcm_chunks.append(
-                                resample_24k_to_16k(response.audio)
-                            )
-                            wav_data = pcm_to_wav(
-                                b"".join(resampled_pcm_chunks),
-                                16000,
+                                resampler.process(
+                                    response.audio, response.audio_sample_rate
+                                )
                             )
                         if response.output_transcript and not sound_selected:
                             text_response_parts.append(response.output_transcript)
@@ -483,7 +487,7 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                         if response.turn_complete:
                             if (
                                 native_audio_model
-                                and not audio_response_chunks
+                                and not audio_response_chunk_count
                                 and not sound_selected
                             ):
                                 _LOGGER.warning(
@@ -492,6 +496,8 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                                 )
                                 continue
                             break
+        except BudgetExceeded as exc:
+            return str(exc)
         except TimeoutError:
             _LOGGER.error(
                 "[turn=%s] %s text path timed out", turn_id, self.integration_name
@@ -541,13 +547,16 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                 )
                 return None
 
+        if resampler is not None and not sound_selected:
+            resampled_pcm_chunks.append(resampler.flush())
+            wav_data = pcm_to_wav(b"".join(resampled_pcm_chunks), resampler.output_rate)
         turn_store.add_audio(assistant_text, wav_data)
 
         _LOGGER.warning(
             "[turn=%s] conversation text path complete text_chars=%d audio_chunks=%d wav_bytes=%d elapsed=%.3fs",
             turn_id,
             len(assistant_text),
-            len(audio_response_chunks),
+            audio_response_chunk_count,
             len(wav_data),
             time.monotonic() - started_at,
         )
@@ -641,17 +650,18 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         intent_response = IntentResponse(language=language)
         intent_response.async_set_speech(assistant_text)
 
+        keep_listening = session_manager.should_continue_conversation(
+            conversation_id,
+            only_after_question=follow_up_only_after_question(
+                {**self.entry.data, **self.entry.options}
+            ),
+        )
+        if keep_listening and voice_turn and voice_turn.speech_profile:
+            session_manager.set_follow_up_profile(conversation_id, voice_turn.speech_profile)
         return conversation.ConversationResult(
             response=intent_response,
             conversation_id=conversation_id,
-            continue_conversation=(
-                session_manager.should_continue_conversation(
-                    conversation_id,
-                    only_after_question=follow_up_only_after_question(
-                        {**self.entry.data, **self.entry.options}
-                    ),
-                )
-            ),
+            continue_conversation=keep_listening,
         )
 
 
@@ -705,6 +715,21 @@ class QwenRealtimeConversationAgent(LiveModelConversationAgent):
 
     async def _async_create_client(self, api_key: str) -> QwenRealtimeClient:
         return QwenRealtimeClient(async_get_clientsession(self.hass), api_key)
+
+
+class QwenChinaConversationAgent(QwenRealtimeConversationAgent):
+    """Handle typed and voice-pipeline turns through China's Qwen endpoint."""
+
+    integration_name = "Qwen China"
+    conversation_event = "qwen_china_conversation_entry"
+    error_response = "Sorry, I could not get a response from Qwen China."
+
+    async def _async_create_client(self, api_key: str) -> QwenRealtimeClient:
+        return QwenRealtimeClient(
+            async_get_clientsession(self.hass),
+            api_key,
+            url=QWEN_CN_REALTIME_URL,
+        )
 
 
 class NovaBedrockConversationAgent(LiveModelConversationAgent):

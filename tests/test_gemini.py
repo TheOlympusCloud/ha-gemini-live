@@ -2,8 +2,9 @@
 
 import asyncio
 import sys
+from threading import get_ident
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, call
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 from google.genai import types
@@ -230,6 +231,11 @@ def test_gemini_config_38_live_tools_opt_into_blocking_behaviour():
 @pytest.mark.parametrize(
     ("model", "level", "expected_level", "behavior"),
     [
+        ("gemini-live-1", None, None, "BLOCKING"),
+        ("gemini-live-1", "minimal", None, "BLOCKING"),
+        ("gemini-live-1", "low", "low", "NON_BLOCKING"),
+        ("gemini-live-1", "medium", "medium", "NON_BLOCKING"),
+        ("gemini-live-1", "high", "high", "NON_BLOCKING"),
         ("gemini-4-live", None, None, "BLOCKING"),
         ("gemini-4-live", "minimal", None, "BLOCKING"),
         ("gemini-4-live", "low", "low", "NON_BLOCKING"),
@@ -258,10 +264,11 @@ def test_gemini_config_thinking_levels_and_tool_behavior(
     )
 
 
-def test_gemini_4_live_uses_fast_mode_with_extended_voice_and_locale():
+@pytest.mark.parametrize("model", ["gemini-live-1", "gemini-4-live"])
+def test_gemini_4_live_uses_fast_mode_with_extended_voice_and_locale(model):
     config = _gemini_config(
         _make_config(
-            model="gemini-4-live",
+            model=model,
             voice="en-gb-storyteller-4",
             speech_language="en-GB",
             use_extended_voices=True,
@@ -280,6 +287,7 @@ def test_gemini_4_live_uses_fast_mode_with_extended_voice_and_locale():
 
 def test_gemini_speech_locale_is_optional_and_gated_by_model():
     for model, language, expected in (
+        ("gemini-live-1", "de-DE", {"language_code": "de-DE"}),
         ("gemini-4-live", "", {}),
         ("gemini-3.8-live", "en-AU", {"language_code": "en-AU"}),
         ("gemini-3.8-live-extended-thinking", "en-GB", {"language_code": "en-GB"}),
@@ -295,29 +303,48 @@ def test_gemini_speech_locale_is_optional_and_gated_by_model():
 
 
 async def test_gemini_voice_catalog_fetches_all_prebuilt_pages(monkeypatch):
-    client = SimpleNamespace(aio=AsyncMock(), close=lambda: None)
+    loop_thread = get_ident()
+    client = MagicMock()
     voice = SimpleNamespace(
         id="en-gb-storyteller-4", display_name="Storyteller", language_code="en-GB"
     )
-    voice_list = AsyncMock(
-        side_effect=[
-            SimpleNamespace(voices=[], next_page_token="next"),
-            SimpleNamespace(voices=[voice], next_page_token=None),
-        ]
-    )
-    client.aio.__aenter__.return_value = SimpleNamespace(
-        voices=SimpleNamespace(list=voice_list)
-    )
+
+    def list_voices(*, type_, page_size, page_token, timeout):
+        assert get_ident() != loop_thread
+        assert type_ == ["prebuilt"]
+        assert page_size == 1000
+        assert 0 < timeout <= 15
+        if page_token is None:
+            return SimpleNamespace(voices=[], next_page_token="next")
+        assert page_token == "next"
+        return SimpleNamespace(voices=[voice], next_page_token=None)
+
+    client.__enter__.return_value.voices.list.side_effect = list_voices
     monkeypatch.setattr("google.genai.Client", lambda **kwargs: client)
-    hass = SimpleNamespace(async_add_executor_job=AsyncMock(side_effect=lambda job: job()))
+    hass = SimpleNamespace(async_add_executor_job=asyncio.to_thread)
 
     assert await async_list_gemini_voices(hass, "key") == [
         GeminiVoice("en-gb-storyteller-4", "Storyteller", "en-GB")
     ]
-    assert voice_list.await_args_list == [
-        call(type_=["prebuilt"], page_size=1000, page_token=None),
-        call(type_=["prebuilt"], page_size=1000, page_token="next"),
-    ]
+    client.__exit__.assert_called_once_with(None, None, None)
+
+
+async def test_voice_catalog_timeout_stops_pagination_and_closes_client(monkeypatch):
+    client = MagicMock()
+    voice_list = client.__enter__.return_value.voices.list
+    voice_list.return_value = SimpleNamespace(voices=[], next_page_token="next")
+    monkeypatch.setattr("google.genai.Client", lambda **kwargs: client)
+    times = iter([0, 2, 16])
+    monkeypatch.setattr("gemini_live.gemini.monotonic", lambda: next(times))
+    hass = SimpleNamespace(async_add_executor_job=asyncio.to_thread)
+
+    with pytest.raises(TimeoutError):
+        await async_list_gemini_voices(hass, "key")
+
+    voice_list.assert_called_once_with(
+        type_=["prebuilt"], page_size=1000, page_token=None, timeout=13
+    )
+    client.__exit__.assert_called_once()
 
 
 def test_gemini_config_search_grounding_combines_with_function_tools():
@@ -448,7 +475,11 @@ async def test_gemini_plain_turn_complete_remains_terminal_marker():
 
 @pytest.mark.parametrize(
     ("model", "expected_receives"),
-    [("gemini-4-live", 3), ("gemini-3.8-live-extended-thinking", 2)],
+    [
+        ("gemini-live-1", 3),
+        ("gemini-4-live", 3),
+        ("gemini-3.8-live-extended-thinking", 2),
+    ],
 )
 async def test_gemini_4_thinking_tracks_status_across_utterances(model, expected_receives):
     sdk_session = _TurnBoundedFakeSDKSession(
@@ -743,3 +774,23 @@ async def test_gemini_unwrapped_json_keeps_its_escaped_quotes():
 )
 async def test_gemini_keeps_arguments_that_are_not_a_json_wrapper(parameters, args):
     assert await _tool_call_arguments(parameters, args) == args
+
+
+@pytest.mark.parametrize(
+    ("mime_type", "rate"),
+    [
+        ("audio/pcm;rate=48000", 48000),
+        ('audio/pcm; channels=1; RATE="44100"', 44100),
+        ("audio/pcm;rate=invalid", None),
+        ("audio/pcm;rate=0", None),
+        (None, None),
+    ],
+)
+async def test_reply_sample_rate(mime_type, rate):
+    blob = SimpleNamespace(data=b"pcm", mime_type=mime_type)
+    turn = SimpleNamespace(parts=[SimpleNamespace(text=None, inline_data=blob)])
+    sdk = _FakeSDKSession(
+        [_sdk_response(_server_content(model_turn=turn, turn_complete=True))]
+    )
+    events = await _collect(GeminiLiveSession(sdk, support_barge_in=False))
+    assert events[0] == LiveEvent(audio=b"pcm", audio_sample_rate=rate)

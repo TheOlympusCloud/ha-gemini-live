@@ -31,7 +31,11 @@ from gemini_live.stt import (
     GPTRealtimeSTT,
     _add_search_tool_instruction,
 )
-from gemini_live.utils import PCM24kTo16kStreamResampler, resample_24k_to_16k
+from gemini_live.utils import (
+    PCM24kTo16kStreamResampler,
+    PCMStreamResampler,
+    resample_24k_to_16k,
+)
 from homeassistant.components.stt import (
     AudioBitRates,
     AudioChannels,
@@ -121,7 +125,9 @@ class FakeConfig:
 class FakeIssueRegistry:
     """No-op issue registry so HA never constructs a real one."""
 
-    def async_delete(self, _domain: str, _issue_id: str, **_kwargs: Any) -> None:
+    def async_delete(
+        self, _domain: str, _issue_id: str, *, defer_to_refresh: bool = False
+    ) -> None:
         return None
 
 
@@ -334,8 +340,9 @@ async def test_unsupported_barge_in_uses_external_vad(
 @pytest.mark.parametrize("barge_in", [False, True])
 @pytest.mark.parametrize("transcribe_output", [False, True])
 @pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("rate", [None, 44100])
 async def test_sound_tool_plays_cue_without_model_speech(
-    barge_in, transcribe_output, enabled
+    barge_in, transcribe_output, enabled, rate
 ):
     hass = FakeHass()
     entity, manager, turns = _make_entity(
@@ -362,6 +369,7 @@ async def test_sound_tool_plays_cue_without_model_speech(
             # be mixed with the selected cue or added to the transcript.
             yield LiveEvent(
                 audio=AUDIO_A,
+                audio_sample_rate=rate,
                 text="Spoken acknowledgement",
                 output_transcript="Spoken acknowledgement",
             )
@@ -401,14 +409,17 @@ async def test_sound_tool_plays_cue_without_model_speech(
         assert turn is not None
 
         async def consume():
-            return b"".join([chunk async for chunk in turn.audio.async_chunks()])
+            target = 16000 if barge_in or enabled else 24000
+            return b"".join([chunk async for chunk in turn.audio.async_chunks(target)])
 
         consumer = asyncio.create_task(consume())
-        expected_audio = (
-            load_sound_pcm()
-            if enabled
-            else resample_24k_to_16k(AUDIO_A) if barge_in else AUDIO_A
-        )
+        if enabled:
+            expected_audio = load_sound_pcm()
+        elif rate:
+            stream = PCMStreamResampler(16000 if barge_in else 24000)
+            expected_audio = stream.process(AUDIO_A, rate) + stream.flush()
+        else:
+            expected_audio = resample_24k_to_16k(AUDIO_A) if barge_in else AUDIO_A
         assert await asyncio.wait_for(consumer, 5) == expected_audio
         if transcribe_output:
             assert turn.assistant_text_stream.text == (
@@ -478,7 +489,8 @@ async def test_typed_sound_response_and_invalid_sound_fallback(
             if end_conversation:
                 calls.append(LiveToolCall("end_conversation", "end-1", {}))
             yield LiveEvent(tool_calls=calls)
-            yield LiveEvent(audio=AUDIO_A, output_transcript="Fallback speech")
+            yield LiveEvent(audio=AUDIO_A[:5], audio_sample_rate=48000)
+            yield LiveEvent(audio=AUDIO_A[5:], output_transcript="Fallback speech")
             yield LiveEvent(turn_complete=True)
 
     session = TextSession()
@@ -499,9 +511,7 @@ async def test_typed_sound_response_and_invalid_sound_fallback(
             assert session.tool_responses[0].response["success"]
         else:
             assert response == "Fallback speech"
-            assert turns.take_audio(response) == pcm_to_wav(
-                resample_24k_to_16k(AUDIO_A)
-            )
+            assert turns.take_audio(response) == pcm_to_wav(AUDIO_A, 48000)
             assert "error" in session.tool_responses[0].response
         assert (
             manager.should_continue_conversation("conversation-1")
@@ -646,7 +656,7 @@ async def test_barge_in_keeps_microphone_forwarding_after_reply(
     assert turn is not None
     assert turn.assistant_text_stream is not None
 
-    chunks = [chunk async for chunk in turn.audio.async_chunks()]
+    chunks = [chunk async for chunk in turn.audio.async_chunks(16000)]
     assert chunks == [resample_24k_to_16k(AUDIO_B)]
     assert resample_24k_to_16k(AUDIO_A) != resample_24k_to_16k(AUDIO_B)
     assert scripted_client.captured_config.support_barge_in is True

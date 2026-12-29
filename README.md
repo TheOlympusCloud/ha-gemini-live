@@ -75,18 +75,18 @@ and assistants for different providers.
 
 1. Follow Home Assistant's [Gemini API-key instructions](https://www.home-assistant.io/integrations/google_generative_ai_conversation/#generate-an-api-key).
 2. Add **Gemini Live**, choose **Google Gemini**, and enter the key.
-3. Select a Live model and voice. **Gemini 4 Live** uses Google's fast default
-   mode for voice replies and smart-home commands. Submit again if the form
-   refreshes to show model-specific options.
+3. Select a Live model and voice. **Gemini 4 Live** and **Gemini Live 1** use
+   Google's fast default mode for voice replies and smart-home commands.
+   Submit again if the form refreshes to show model-specific options.
 4. Keep **Assist** selected under **LLM APIs** to enable Home Assistant control,
    and submit the form.
 5. Select the matching **Gemini Live** conversation, STT, and TTS entities in
    your Assist pipeline.
 
-On Gemini 4 Live and both Gemini 3.8 Live models, choose a locale such as
-`en-GB` from the **Speech language / region** dropdown for spoken replies.
-Choose **Use Gemini's default** to clear a saved locale. On Gemini 4 Live,
-enable **Use the extended voice library** and submit the form to load Google's
+On Gemini Live 1, Gemini 4 Live and both Gemini 3.8 Live models, choose a
+locale such as `en-GB` from the **Speech language / region** dropdown for
+spoken replies. Choose **Use Gemini's default** to clear a saved locale. On
+Gemini Live 1 and Gemini 4 Live, enable **Use the extended voice library** and submit the form to load Google's
 preset voices. After changing the locale, submit to refresh the voice picker,
 then choose a voice and save.
 
@@ -114,6 +114,10 @@ available API quota; this integration does not offer ChatGPT sign-in. Check your
 [Realtime pricing](https://developers.openai.com/api/docs/pricing).
 
 ### QwenCloud setup
+
+For a mainland China account in the Beijing region, choose **Qwen China**
+instead of **QwenCloud** and use the key for that region. The model and voice
+choices are the same. Existing QwenCloud entries use the international endpoint.
 
 1. Sign in to the [QwenCloud console](https://home.qwencloud.com/) and follow
    the [first API call guide](https://docs.qwencloud.com/developer-guides/getting-started/first-api-call)
@@ -370,23 +374,37 @@ upgrade to the latest version.
 | Detailed logging | Enables verbose logs from this custom integration. These logs can contain transcripts, model details, and tool-call information. |
 | Sound responses | Enables the optional `play_sound` tool for short beep responses instead of speech. Disabled by default. |
 | Listen for a follow-up only when the model needs more info | Available for Gemini, OpenAI, QwenCloud, and ElevenLabs Agents. When enabled, the satellite returns to wake-word mode after each reply unless the model calls `keep_listening` to request an answer. Disabled by default, preserving the current follow-up behaviour. |
+| Follow-up sensitivity | Experimental adaptive silence detection. Choose **High** for quieter replies, **Normal** as a starting point, **Low** to reject more background noise, or **Off** (default) to disable filtering. |
 | Transcribe Gemini / GPT | Streams the model's spoken-response transcript into Home Assistant while native audio is still arriving. Disabled by default for the lowest playback latency. |
 | Google Search grounding | Gemini only. Gives the Live model access to Google's built-in Search tool for current or verifiable web information. Optional and disabled by default. Search use may add Gemini API charges. |
-| Thinking level | Gemini 4 Live offers **Minimal** (the fast default), **Low**, **Medium**, and **High**. For Gemini 3.8, select **Gemini 3.8 Live Extended Thinking** to use **Low** (default), **Medium**, or **High**. Higher levels may increase latency and cost. |
+| Thinking level | Gemini Live 1 and Gemini 4 Live offer **Minimal** (the fast default), **Low**, **Medium**, and **High**. For Gemini 3.8, select **Gemini 3.8 Live Extended Thinking** to use **Low** (default), **Medium**, or **High**. Higher levels may increase latency and cost. |
 | Encourage web search | OpenAI only. Encourages the model to use an exposed search-like Assist tool. This is a prompt hint, not Gemini Search grounding. Disabled by default. |
 | Support barge-in | Experimental: keeps microphone audio streaming while the live model is speaking so the user can interrupt a response. Requires the Home Assistant Core interrupt path and a compatible full-duplex voice client or satellite. Disabled by default. |
-| Response inactivity timeout | Closes and discards a live provider session after 15–120 seconds without response activity. Defaults to 30 seconds. This does not change Home Assistant's external-VAD listening timeout. |
+| Response inactivity timeout | Closes and discards a live provider session after 15–120 seconds without response activity for voice or typed requests. Defaults to 60 seconds. Existing saved values are preserved. This does not change Home Assistant's external-VAD listening timeout. |
 
 With **Listen for a follow-up only when the model needs more info** enabled,
 "Turn off the lamp" normally ends the exchange, while "Which lamp?" keeps
-listening if the model requests it. This is a model-directed preference: the
-integration instructs the model to call `keep_listening` before speaking a
-question. If it omits the call, or calls after Home Assistant has received the
-continuation decision, the satellite returns to wake-word mode even if the
-reply asks a question. In particular, with response transcription disabled,
-that decision can be handed over as soon as response audio starts streaming.
-The setting reduces unwanted follow-up windows; it does not filter background
+listening if the model requests it. The integration asks the model to call
+`keep_listening` before speaking a question and also accepts calls made
+while the reply is streaming. Playback can start before the decision, even
+with response transcription disabled. If the model omits the call or ends
+the conversation, the satellite returns to wake-word mode.
+The setting reduces unwanted follow-up windows. It does not filter background
 noise while the microphone is open. PersonaPlex does not offer this setting.
+
+**Adaptive follow-up silence detection** works with continuous and question-only
+follow-ups. The first voice command streams normally. The integration estimates
+speech and background levels from up to ten seconds of that command. It keeps
+these measurements in memory for the same device and conversation. If the
+recording lacks a clear difference between speech and noise, filtering is skipped.
+
+For a filtered follow-up, audio starts streaming after 60 ms above the threshold.
+The preceding 300 ms are included to preserve the beginning of the reply.
+High, Normal and Low use 10%, 20% and 35% of the measured speech RMS respectively,
+with a minimum of twice the estimated noise level and 0.1% of full scale.
+Loud background sounds can still trigger streaming. If nobody speaks, the turn
+ends silently when Home Assistant closes the microphone, or after nine seconds
+with barge-in enabled. Detailed logging shows the measured levels and decision.
 
 For most assistants, choose **Gemini 3.8 Live**: it is optimized for immediate,
 low-latency conversation and direct smart-home commands. Choose **Gemini 3.8
@@ -411,6 +429,48 @@ apply to the selected model are omitted from the follow-up form.
 
 To change the options later, open **Settings > Devices & services**, select
 **Gemini Live**, and select **Configure** or **Reconfigure**.
+
+### Usage sensors and budgets
+
+Open **Settings → Devices & services → Gemini Live** and select the device
+for your entry. Its **Diagnostics** section contains regular Home Assistant
+sensor entities. You can add them to dashboards, view their history or use
+them as automation triggers. Each entry has its own counters, even when
+multiple entries use the same API key.
+
+| Sensors | What they measure |
+| --- | --- |
+| Daily and monthly requests | One typed or voice request when the first input is sent. Audio chunks and tool continuations count as part of that request. A locally filtered silent turn sends no input. |
+| Daily and monthly connections | New live sessions. Several requests can share one connection. |
+| Time to first output and request duration | Milliseconds from the first input, including microphone time. First output includes a tool call. |
+| Last request and period tokens | Provider-reported totals. Input, output, audio, text, cached and thinking breakdowns appear when available. |
+| Last, daily and monthly estimated cost | Local estimates using the prices you enter. Pricing starts when configured. |
+| Budget blocked | `yes` when a configured limit pauses new requests, otherwise `no`. |
+
+Gemini Live, OpenAI Realtime, both Qwen regions and Amazon Nova Sonic can
+report token usage. Providers without token reports, including ElevenLabs
+Agents, still have request limits, timing and optional flat-rate estimates.
+Optional sensors appear after their first measurement. Missing values are
+unknown, not zero.
+
+Select **Configure → Usage and budgets** to set daily or monthly limits.
+All limits are off by default. Enter zero to disable an individual limit.
+For cost estimates, use either a flat amount per request or both input and
+output prices per million tokens, in the currency configured in Home Assistant.
+Optional audio and cached input prices adjust the base rates. Leave them at
+zero to use the base rates. Use **Model settings** to change the API key,
+model or voice without clearing the budget.
+
+Home Assistant issues a persistent notification at 80% and pauses new
+requests at 100%. If a response lacks the measurements needed for a configured
+limit, that limit pauses requests until the period resets or you disable it.
+Counts persist across restarts and reset at local midnight or the start of
+the month. Removing the entry deletes its local meter data.
+
+These limits apply only to this integration entry. In-flight responses,
+simultaneous requests, unreported charges and provider-specific pricing can
+make the actual bill differ from the estimate. Use provider-side spending
+controls when you need an account-wide limit.
 
 ## Create An Assist Pipeline
 

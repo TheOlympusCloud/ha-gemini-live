@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
@@ -17,6 +16,9 @@ from weakref import WeakValueDictionary
 from homeassistant.core import Context, HomeAssistant
 
 from .live import LiveClient, LiveConfig, LiveSession
+from .meter import BudgetExceeded, MeteredTurn, UsageMeter
+from .speech_gate import SpeechProfile
+from .utils import PCMStreamResampler
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -43,6 +45,7 @@ class PipelineTurn:
     audio: bytes | AudioStream
     assistant_text_stream: TextStream | None = None
     complete_conversation: bool = False
+    speech_profile: SpeechProfile | None = None
 
 
 class AudioStream:
@@ -63,7 +66,8 @@ class AudioStream:
         pause_before_consumer: bool = True,
     ) -> None:
         """Initialize an audio stream."""
-        self._queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self._queue: asyncio.Queue[tuple[bytes, int | None] | None] = asyncio.Queue()
+        self.sample_rate: int | None = None
         self._finished = False
         self._on_cancel = on_cancel
         self._max_buffer_bytes = max(1, max_buffer_bytes)
@@ -77,7 +81,7 @@ class AudioStream:
         self._can_produce.set()
         self._interrupt_callbacks: set[Callable[[], None]] = set()
 
-    async def add_chunk(self, chunk: bytes) -> None:
+    async def add_chunk(self, chunk: bytes, sample_rate: int | None = None) -> None:
         """Add one PCM audio chunk, pausing while the buffer is full.
 
         Backpressure keeps the queued output small so a barge-in
@@ -96,7 +100,8 @@ class AudioStream:
         if self._finished:
             return
         self._buffered_bytes += len(chunk)
-        self._queue.put_nowait(chunk)
+        self.sample_rate = sample_rate or self.sample_rate
+        self._queue.put_nowait((chunk, self.sample_rate))
 
     def finish(self) -> None:
         """Signal that no more audio chunks will arrive."""
@@ -115,6 +120,7 @@ class AudioStream:
         if self._finished:
             return
 
+        self.sample_rate = None
         for callback in tuple(self._interrupt_callbacks):
             callback()
 
@@ -127,7 +133,7 @@ class AudioStream:
                 break
             if chunk is not None:
                 discarded_chunks += 1
-                discarded_bytes += len(chunk)
+                discarded_bytes += len(chunk[0])
         self._buffered_bytes = 0
         self._can_produce.set()
         if discarded_chunks:
@@ -146,18 +152,28 @@ class AudioStream:
 
         return unsubscribe
 
-    async def async_chunks(self) -> AsyncGenerator[bytes]:
-        """Yield buffered and future PCM chunks."""
+    async def async_chunks(self, output_rate: int | None = None) -> AsyncGenerator[bytes]:
+        """Convert native PCM only once the consumer knows its playback rate."""
+        converter = PCMStreamResampler(output_rate) if output_rate else None
+        unsubscribe = self.subscribe_interrupt(converter.reset) if converter else None
         consumed = False
         self._backpressure = True
         try:
-            while (chunk := await self._queue.get()) is not None:
+            while (item := await self._queue.get()) is not None:
+                chunk, rate = item
                 self._buffered_bytes -= len(chunk)
                 if self._buffered_bytes < self._max_buffer_bytes:
                     self._can_produce.set()
-                yield chunk
+                if converter:
+                    chunk = converter.process(chunk, rate or output_rate)
+                if chunk:
+                    yield chunk
             consumed = True
+            if converter and (tail := converter.flush()):
+                yield tail
         finally:
+            if unsubscribe:
+                unsubscribe()
             if not consumed and self._on_cancel is not None:
                 self._on_cancel()
 
@@ -194,98 +210,102 @@ class TextStream:
             yield chunk
 
 
+TURN_STORE_LIMIT = 20
+HANDOFF_TIMEOUT = 120.0
+
+
+@dataclass(eq=False, slots=True)
+class _Handoff:
+    """One unclaimed pipeline result, identified by instance even for repeated text."""
+
+    key: PipelineTurn | str | TextStream
+    audio: bytes | AudioStream
+
+
 class TurnStore:
-    """Keep pipeline handoffs isolated and correlate them by their text."""
+    """Bound unclaimed results across the conversation and TTS stages."""
 
     def __init__(self) -> None:
-        """Initialize the turn store."""
-        self._voice_turns: deque[PipelineTurn] = deque(maxlen=100)
-        self._audio: deque[tuple[str, bytes | AudioStream]] = deque(maxlen=100)
-        self._streaming_audio: deque[tuple[TextStream, AudioStream]] = deque(maxlen=100)
+        self._pending: dict[_Handoff, asyncio.TimerHandle] = {}
+
+    def _add(self, item: _Handoff) -> None:
+        if len(self._pending) >= TURN_STORE_LIMIT:
+            self._discard(next(iter(self._pending)))
+        self._pending[item] = asyncio.get_running_loop().call_later(
+            HANDOFF_TIMEOUT, self._discard, item
+        )
+
+    def _take(self, item: _Handoff) -> None:
+        """Transfer ownership to the next stage without interrupting playback."""
+        self._pending.pop(item).cancel()
+
+    def _discard(self, item: _Handoff) -> None:
+        self._take(item)
+        if isinstance(item.audio, AudioStream):
+            item.audio.finish()
+        if isinstance(item.key, PipelineTurn) and item.key.assistant_text_stream:
+            item.key.assistant_text_stream.finish()
+
+    def clear(self) -> None:
+        """Release all unclaimed results and timers on unload."""
+        for item in tuple(self._pending):
+            self._discard(item)
 
     def add_voice_turn(self, turn: PipelineTurn) -> None:
-        """Store a voice turn for the conversation stage."""
-        self._discard_stale_voice_audio()
-        self._voice_turns = deque(
-            (
-                existing_turn
-                for existing_turn in self._voice_turns
-                if existing_turn.conversation_id != turn.conversation_id
-            ),
-            maxlen=100,
-        )
-        self._voice_turns.append(turn)
-
-    def _discard_stale_voice_audio(self) -> None:
-        """Discard unconsumed audio left by an earlier voice pipeline turn."""
-        for _text, audio in self._audio:
-            if isinstance(audio, AudioStream):
-                audio.finish()
-        for _text_stream, audio_stream in self._streaming_audio:
-            audio_stream.finish()
-        self._audio = deque(
-            (
-                (text, audio)
-                for text, audio in self._audio
-                if not isinstance(audio, AudioStream)
-            ),
-            maxlen=100,
-        )
-        self._streaming_audio.clear()
+        """Replace an abandoned turn from the same conversation."""
+        for item in tuple(self._pending):
+            if (
+                isinstance(item.key, PipelineTurn)
+                and item.key.conversation_id == turn.conversation_id
+            ):
+                self._discard(item)
+        self._add(_Handoff(turn, turn.audio))
 
     def take_voice_turn(
-        self,
-        conversation_id: str,
-        user_text: str,
+        self, conversation_id: str, user_text: str
     ) -> PipelineTurn | None:
-        """Take the oldest completed voice turn matching the STT transcript."""
-        for index, turn in enumerate(self._voice_turns):
-            if turn.user_text != user_text:
-                continue
-            if turn.conversation_id == conversation_id:
-                del self._voice_turns[index]
+        """Match both conversation and transcript."""
+        for item in self._pending:
+            turn = item.key
+            if (
+                isinstance(turn, PipelineTurn)
+                and turn.conversation_id == conversation_id
+                and turn.user_text == user_text
+            ):
+                self._take(item)
                 return turn
         return None
 
     def add_audio(self, assistant_text: str, audio: bytes | AudioStream) -> None:
         """Store one response's audio for the TTS stage."""
         if audio:
-            self._audio.append((assistant_text, audio))
+            self._add(_Handoff(assistant_text, audio))
 
     def take_audio(self, assistant_text: str) -> bytes | AudioStream | None:
         """Take the oldest audio response matching the TTS message."""
-        for index, (text, audio) in enumerate(self._audio):
-            if text == assistant_text:
-                del self._audio[index]
-                return audio
+        for item in self._pending:
+            if item.key == assistant_text:
+                self._take(item)
+                return item.audio
         return None
 
     def add_streaming_audio(self, text: TextStream, audio: AudioStream) -> None:
         """Store audio waiting for Home Assistant's streaming TTS input."""
-        self._streaming_audio.append((text, audio))
-        _LOGGER.debug(
-            "Queued streaming audio for transcript prefix %r",
-            text.text[:80],
-        )
+        self._add(_Handoff(text, audio))
 
     def take_streaming_audio(self, initial_text: str) -> AudioStream | None:
         """Take streaming audio whose transcript matches the TTS input."""
-        for index, (text_stream, audio_stream) in enumerate(self._streaming_audio):
-            transcript = text_stream.text
+        for item in self._pending:
+            if not isinstance(item.key, TextStream):
+                continue
+            transcript = item.key.text
             if transcript and (
                 transcript.startswith(initial_text)
                 or initial_text.startswith(transcript)
             ):
-                del self._streaming_audio[index]
-                _LOGGER.debug(
-                    "Matched streaming audio for TTS input prefix %r",
-                    initial_text[:80],
-                )
-                return audio_stream
-        _LOGGER.debug(
-            "No streaming audio matched TTS input prefix %r",
-            initial_text[:80],
-        )
+                self._take(item)
+                assert isinstance(item.audio, AudioStream)
+                return item.audio
         return None
 
 
@@ -297,13 +317,15 @@ class _LiveConnection:
     session: Any
     config_signature: str
     turn_complete: bool = False
+    follow_up_profile: SpeechProfile | None = None
 
 
 class LiveSessionManager:
     """Own one live-model connection per Home Assistant conversation."""
 
-    def __init__(self) -> None:
+    def __init__(self, meter: UsageMeter | None = None) -> None:
         """Initialize the manager."""
+        self.meter = meter
         self._connections: dict[str, _LiveConnection] = {}
         self._completed_conversations: set[str] = set()
         self._sessions_to_retire: set[str] = set()
@@ -326,6 +348,14 @@ class LiveSessionManager:
         signature = self._config_signature(config)
         conversation_lock = self._lock_for(conversation_id)
         async with conversation_lock:
+            if self.meter:
+                try:
+                    self.meter.check()
+                except BudgetExceeded:
+                    self.complete_conversation(conversation_id)
+                    if old := self._connections.get(conversation_id):
+                        await self._async_close(conversation_id, old)
+                    raise
             connection = self._connections.get(conversation_id)
             if connection and (
                 connection.config_signature != signature
@@ -342,6 +372,8 @@ class LiveSessionManager:
                     config_signature=signature,
                 )
                 self._connections[conversation_id] = connection
+                if self.meter:
+                    self.meter.add(connections=1)
                 _LOGGER.info(
                     "Opened live-model session for conversation %s with config %s",
                     conversation_id,
@@ -352,8 +384,12 @@ class LiveSessionManager:
             connection.turn_complete = False
             if current_task is not None:
                 self._active_turn_tasks[conversation_id] = current_task
+            turn = MeteredTurn(connection.session, self.meter) if self.meter else None
             try:
-                yield connection.session
+                yield turn or connection.session
+            except BudgetExceeded:
+                self.complete_conversation(conversation_id)
+                raise
             except asyncio.CancelledError:
                 # Barge-in listeners outlive the model's response. Stopping
                 # that idle listener for the next pipeline must preserve the
@@ -365,6 +401,8 @@ class LiveSessionManager:
                 await self._async_close(conversation_id, connection)
                 raise
             finally:
+                if turn:
+                    turn.finish()
                 if self._active_turn_tasks.get(conversation_id) is current_task:
                     self._active_turn_tasks.pop(conversation_id, None)
                 if (
@@ -383,7 +421,23 @@ class LiveSessionManager:
 
     def complete_conversation(self, conversation_id: str) -> None:
         """Mark a conversation complete and retire its session after the turn."""
+        self.set_follow_up_profile(conversation_id, None)
         self._completed_conversations.add(conversation_id)
+
+    def set_follow_up_profile(
+        self, conversation_id: str, profile: SpeechProfile | None
+    ) -> None:
+        """Arm only the next requested follow-up on this live connection."""
+        if connection := self._connections.get(conversation_id):
+            connection.follow_up_profile = profile
+
+    def follow_up_profile(
+        self, conversation_id: str, device_id: str | None
+    ) -> SpeechProfile | None:
+        """Do not transfer microphone calibration between devices."""
+        connection = self._connections.get(conversation_id)
+        profile = connection.follow_up_profile if connection else None
+        return profile if profile and profile.device_id == device_id else None
 
     def retire_session(self, conversation_id: str) -> None:
         """Retire a failed session without ending the HA conversation."""
@@ -401,6 +455,7 @@ class LiveSessionManager:
 
     def reset_conversation(self, conversation_id: str) -> None:
         """Reset completed conversation status for a new user input."""
+        self.set_follow_up_profile(conversation_id, None)
         self._completed_conversations.discard(conversation_id)
         self._listen_requested.discard(conversation_id)
 

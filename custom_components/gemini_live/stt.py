@@ -45,6 +45,7 @@ from .const import (
     CONF_ENCOURAGE_WEB_SEARCH,
     CONF_ENABLE_SOUND_RESPONSES,
     CONF_FOLLOW_UP_ONLY_AFTER_QUESTION,
+    CONF_FOLLOW_UP_SENSITIVITY,
     CONF_MODEL,
     CONF_PROVIDER,
     CONF_RESPONSE_TIMEOUT,
@@ -67,11 +68,12 @@ from .const import (
     DEFAULT_ENCOURAGE_WEB_SEARCH,
     DEFAULT_ENABLE_SOUND_RESPONSES,
     DEFAULT_FOLLOW_UP_ONLY_AFTER_QUESTION,
+    DEFAULT_FOLLOW_UP_SENSITIVITY,
     DEFAULT_SYSTEM_INSTRUCTION,
     DEFAULT_SEARCH_GROUNDING,
     DOMAIN,
-    GEMINI_4_DEFAULT_THINKING_LEVEL,
-    GEMINI_4_LIVE_MODEL,
+    MINIMAL_THINKING_LEVEL,
+    MINIMAL_THINKING_MODELS,
     GEMINI_LIVE_TTS_PLACEHOLDER,
     GEMINI_SESSION_MANAGER_KEY,
     GEMINI_TURN_STORE_KEY,
@@ -81,6 +83,7 @@ from .const import (
     PROVIDER_NOVA,
     PROVIDER_OPENAI,
     PROVIDER_QWEN,
+    PROVIDER_QWEN_CN,
     PROVIDER_ELEVENLABS,
     CONF_ELEVENLABS_AGENT_ID,
     CONF_TRANSCRIBE_ELEVENLABS,
@@ -89,6 +92,7 @@ from .const import (
     ELEVENLABS_SUPPORTED_LANGUAGES,
     ELEVENLABS_SYSTEM_INSTRUCTION,
     CONF_TRANSCRIBE_QWEN,
+    QWEN_CN_REALTIME_URL,
     QWEN_SUPPORTED_LANGUAGES,
     SUPPORTED_LANGUAGES,
 )
@@ -102,21 +106,22 @@ from .sounds import (
     SOUND_INSTRUCTION,
     async_sound_response,
 )
+from .device import entry_device_info
 from .runtime import (
     AudioStream,
     PipelineTurn,
     TextStream,
     active_pipeline_context,
 )
-from .utils import (
-    PCM24kTo16kStreamResampler,
-    set_detailed_logging,
-)
+from .speech_gate import SpeechCalibration, SpeechGate
+from .meter import BudgetExceeded
+from .utils import set_detailed_logging
 
 _LOGGER = logging.getLogger(__name__)
 
 # Target optimal chunk payload size (100ms of 16kHz 16-bit mono PCM = 3200 bytes)
 OPTIMAL_STREAM_CHUNK_SIZE = 3200
+FOLLOW_UP_ONSET_TIMEOUT = 9.0
 
 # Smaller chunks while barge-in is enabled (40ms of 16kHz 16-bit mono PCM)
 # so user speech is forwarded to the provider with less interruption latency.
@@ -201,18 +206,26 @@ _END_CONVERSATION_INSTRUCTION = (
 )
 
 _KEEP_LISTENING_INSTRUCTION = (
-    "Home Assistant stops listening after each reply unless you ask it not to. "
-    f"If your reply asks the user a question they need to answer, call "
-    f"{KEEP_LISTENING_TOOL_NAME} FIRST, before speaking, so the microphone stays "
-    "open for their answer. Do not call it for replies that don't ask anything."
+    "If a request is ambiguous or missing essential information, ask one short "
+    "clarifying question instead of guessing. Whenever you expect the user to "
+    f"reply, you MUST call {KEEP_LISTENING_TOOL_NAME} BEFORE speaking. This "
+    "includes asking for clarification, requesting confirmation, offering a "
+    "choice, or asking whether to take another action. Without this call, Home "
+    "Assistant closes the microphone and the user must wake it again to answer. "
+    f"For example, if the user says 'Set a timer', call {KEEP_LISTENING_TOOL_NAME} "
+    "first, then ask 'For how long?' If two lights match their request, call "
+    f"{KEEP_LISTENING_TOOL_NAME} first, then ask which one they mean. "
+    "Do not call it when no reply is expected. Do not routinely ask whether "
+    "the user needs anything else."
 )
 
 _KEEP_LISTENING_TOOL = LiveTool(
     name=KEEP_LISTENING_TOOL_NAME,
     description=(
-        "Call this BEFORE speaking a reply that asks the user a question, so Home "
-        "Assistant keeps the microphone open for their answer. Do not call it for "
-        "replies that don't ask anything."
+        "REQUIRED before speaking whenever you expect the user to reply. Keeps "
+        "the microphone open for their answer. Call before asking for missing "
+        "details, confirmation, or a choice, even if you already used another "
+        "tool this turn. Skip when no reply is expected."
     ),
     parameters={
         "type": "object",
@@ -564,6 +577,7 @@ async def async_setup_entry(
     entity_class = {
         PROVIDER_OPENAI: GPTRealtimeSTT,
         PROVIDER_QWEN: QwenRealtimeSTT,
+        PROVIDER_QWEN_CN: QwenChinaSTT,
         PROVIDER_NOVA: NovaBedrockSTT,
         PROVIDER_ELEVENLABS: ElevenLabsAgentsSTT,
     }.get(provider, GeminiLiveSTT)
@@ -579,6 +593,8 @@ class LiveModelSTT(SpeechToTextEntity):
     """Shared speech-to-text pipeline for realtime model providers."""
 
     _attr_should_poll = False
+    _attr_has_entity_name = True
+    _attr_translation_key = "live_stt"
     integration_domain = DOMAIN
     integration_name = "Live Model"
     session_manager_key = GEMINI_SESSION_MANAGER_KEY
@@ -594,7 +610,7 @@ class LiveModelSTT(SpeechToTextEntity):
     def __init__(self, entry: ConfigEntry) -> None:
         """Initialize the STT entity."""
         self.entry = entry
-        self._attr_name = self.integration_name
+        self._attr_device_info = entry_device_info(entry, self.integration_name)
         self._attr_unique_id = f"{entry.entry_id}_stt"
 
     async def _async_create_client(self, api_key: str) -> Any:
@@ -609,14 +625,6 @@ class LiveModelSTT(SpeechToTextEntity):
     def _set_detailed_logging(self, enabled: bool) -> None:
         """Set provider package logging verbosity."""
         set_detailed_logging(enabled)
-
-    @property
-    def name(self) -> str:
-        return self._attr_name
-
-    @property
-    def unique_id(self) -> str:
-        return self._attr_unique_id
 
     def _effective_support_barge_in(self) -> bool:
         """Return whether barge-in is both configured and supported by Core."""
@@ -676,6 +684,8 @@ class LiveModelSTT(SpeechToTextEntity):
                 turn_id,
                 conversation_id,
             )
+        # reset_conversation consumes the previous turn's invitation to listen.
+        profile = session_manager.follow_up_profile(conversation_id, device_id)
         session_manager.reset_conversation(conversation_id)
         turn_store = entry_data[self.turn_store_key]
         active_chat_session = chat_session.current_session.get()
@@ -711,6 +721,25 @@ class LiveModelSTT(SpeechToTextEntity):
             config.get(CONF_ENABLE_SOUND_RESPONSES, DEFAULT_ENABLE_SOUND_RESPONSES)
         )
         only_after_question = follow_up_only_after_question(config)
+        calibration = None
+        gate = None
+        sensitivity = config.get(CONF_FOLLOW_UP_SENSITIVITY, DEFAULT_FOLLOW_UP_SENSITIVITY)
+        if sensitivity != "off":
+            if profile is None:
+                calibration = SpeechCalibration()
+            else:
+                threshold = profile.threshold(sensitivity)
+                if threshold is not None:
+                    gate = SpeechGate(threshold)
+                _LOGGER.debug(
+                    "[turn=%s] follow-up RMS speech=%.3f%% noise=%.3f%% "
+                    "threshold=%s sensitivity=%s",
+                    turn_id,
+                    profile.speech,
+                    profile.noise,
+                    f"{threshold:.3f}%" if threshold is not None else "bypassed",
+                    sensitivity,
+                )
         api_ids = config.get(CONF_LLM_HASS_API, [llm.LLM_API_ASSIST])
 
         if api_ids:
@@ -813,8 +842,8 @@ class LiveModelSTT(SpeechToTextEntity):
             search_grounding=(self.supports_search_grounding and encourage_web_search),
             thinking_level=config.get(
                 CONF_THINKING_LEVEL,
-                GEMINI_4_DEFAULT_THINKING_LEVEL
-                if model == GEMINI_4_LIVE_MODEL
+                MINIMAL_THINKING_LEVEL
+                if model in MINIMAL_THINKING_MODELS
                 else DEFAULT_THINKING_LEVEL,
             ),
         )
@@ -863,13 +892,8 @@ class LiveModelSTT(SpeechToTextEntity):
         )
         response_audio_stream = AudioStream(
             lambda: session_manager.cancel_conversation(self.hass, conversation_id),
-            pause_before_consumer=not transcribe_output,
+            pause_before_consumer=not (transcribe_output or only_after_question),
         )
-        response_audio_resampler = PCM24kTo16kStreamResampler()
-        # Barge-in playback and the bundled 16 kHz sound cues need 16 kHz.
-        # Otherwise keep the model's native 24 kHz audio and let Core convert
-        # it for the consumer, which preserves the voice's high frequencies.
-        native_rate_output = not support_barge_in and not sound_responses_enabled
         response_text_stream = TextStream() if transcribe_output else None
 
         # The placeholder must carry the turn id: Home Assistant caches TTS
@@ -878,6 +902,13 @@ class LiveModelSTT(SpeechToTextEntity):
         # published turn's user_text and the STT transcript so the voice-turn
         # lookup still matches.
         fallback_user_text = f"{self.tts_placeholder} {turn_id}"
+        # Keep the conversation stage open for tool calls until the answer ends.
+        # Without transcription, stream only the existing unique TTS key. Pad
+        # it past Assist's 60-character threshold so playback can start now.
+        handoff_stream = response_text_stream
+        if only_after_question and not transcribe_output:
+            handoff_stream = TextStream()
+            handoff_stream.add_chunk(fallback_user_text.ljust(61))
 
         def silent_success() -> SpeechResult:
             """Finish an unrecognized turn without surfacing an STT error.
@@ -922,7 +953,7 @@ class LiveModelSTT(SpeechToTextEntity):
             )
 
             async def send_audio() -> None:
-                nonlocal audio_sent
+                nonlocal audio_sent, last_response_activity
                 try:
                     first_chunk = True
                     audio_buffer = bytearray()
@@ -942,6 +973,14 @@ class LiveModelSTT(SpeechToTextEntity):
                                 if data_offset != -1:
                                     chunk = chunk[data_offset + 8 :]
 
+                        if calibration is not None and not first_audio.is_set():
+                            calibration.add(chunk)
+                        if gate is not None and not gate.open:
+                            chunk = gate.feed(chunk)
+                            if not chunk:
+                                continue
+                            last_response_activity = time.monotonic()
+                            _LOGGER.debug("[turn=%s] follow-up speech detected", turn_id)
                         audio_buffer.extend(chunk)
 
                         while len(audio_buffer) >= stream_chunk_size:
@@ -989,6 +1028,8 @@ class LiveModelSTT(SpeechToTextEntity):
                     if audio_sent:
                         _LOGGER.debug("[turn=%s] signalling audio stream end", turn_id)
                         await session.end_audio()
+                    elif gate is not None:
+                        _LOGGER.debug("[turn=%s] silent follow-up discarded", turn_id)
                 except asyncio.CancelledError:
                     _LOGGER.warning(
                         "[turn=%s] audio sender cancelled (response_started=%s)",
@@ -1067,7 +1108,6 @@ class LiveModelSTT(SpeechToTextEntity):
                             # Discard queued output audio but keep the Home
                             # Assistant stream open.
                             response_audio_stream.interrupt()
-                            response_audio_resampler.reset()
                             replacement_response_pending = True
                             text_response_parts.clear()
                             _LOGGER.debug(
@@ -1141,7 +1181,6 @@ class LiveModelSTT(SpeechToTextEntity):
                                             sound_selected = True
                                             replacement_response_pending = False
                                             response_audio_stream.interrupt()
-                                            response_audio_resampler.reset()
                                             text_response_parts.clear()
                                             label = f"[Sound: {tool_result['sound']}]"
                                             text_response_parts.append(label)
@@ -1158,7 +1197,8 @@ class LiveModelSTT(SpeechToTextEntity):
                                                     pcm[
                                                         offset : offset
                                                         + OPTIMAL_STREAM_CHUNK_SIZE
-                                                    ]
+                                                    ],
+                                                    16000,
                                                 )
                                 elif llm_api is not None:
                                     try:
@@ -1235,9 +1275,10 @@ class LiveModelSTT(SpeechToTextEntity):
                             audio_response_chunk_count += 1
                             audio_response_bytes += len(response.audio)
                             await response_audio_stream.add_chunk(
-                                response.audio
-                                if native_rate_output
-                                else response_audio_resampler.process(response.audio)
+                                response.audio,
+                                response.audio_sample_rate
+                                or response_audio_stream.sample_rate
+                                or 24000,
                             )
                             first_audio.set()
 
@@ -1294,9 +1335,6 @@ class LiveModelSTT(SpeechToTextEntity):
                                     turn_id,
                                 )
                                 continue
-                            await response_audio_stream.add_chunk(
-                                response_audio_resampler.flush()
-                            )
                             session_manager.set_turn_complete(conversation_id)
                             if support_barge_in and first_audio.is_set():
                                 # The provider turn is complete, but Home
@@ -1313,6 +1351,8 @@ class LiveModelSTT(SpeechToTextEntity):
                                     audio_response_chunk_count,
                                 )
                                 response_audio_stream.finish()
+                                if only_after_question and handoff_stream is not None:
+                                    handoff_stream.finish()
                                 continue
                             _LOGGER.warning(
                                 "[turn=%s] turnComplete received; breaking receive loop (audio_chunks=%d text_parts=%d)",
@@ -1331,9 +1371,6 @@ class LiveModelSTT(SpeechToTextEntity):
                         _LOGGER.warning(
                             "[turn=%s] live-model connection closed normally",
                             turn_id,
-                        )
-                        await response_audio_stream.add_chunk(
-                            response_audio_resampler.flush()
                         )
                         return
                     elif user_message := self._api_error_message(exc):
@@ -1381,13 +1418,23 @@ class LiveModelSTT(SpeechToTextEntity):
                 # HA persistently caches TTS audio by message. A per-turn message
                 # prevents it from replaying an earlier live-model audio stream.
                 tts_message = f"{self.tts_placeholder} {turn_id}"
+                turn_profile = profile
+                if calibration is not None:
+                    turn_profile = calibration.profile(device_id)
+                    _LOGGER.debug(
+                        "[turn=%s] initial RMS speech=%.3f%% noise=%.3f%%",
+                        turn_id,
+                        turn_profile.speech,
+                        turn_profile.noise,
+                    )
                 turn_store.add_voice_turn(
                     PipelineTurn(
                         conversation_id=conversation_id,
                         user_text=user_text,
                         assistant_text=tts_message,
                         audio=response_audio_stream,
-                        assistant_text_stream=response_text_stream,
+                        assistant_text_stream=handoff_stream,
+                        speech_profile=turn_profile,
                     )
                 )
                 if not result_future.done():
@@ -1403,11 +1450,20 @@ class LiveModelSTT(SpeechToTextEntity):
             publish_task = asyncio.create_task(publish_streaming_turn())
 
             try:
+                onset_deadline = time.monotonic() + FOLLOW_UP_ONSET_TIMEOUT
                 done: set[asyncio.Task[Any]] = set()
                 while not done:
                     remaining = response_inactivity_timeout - (
                         time.monotonic() - last_response_activity
                     )
+                    # With external VAD disabled the microphone can stay open
+                    # forever. Bound only the wait for the first speech frames.
+                    if support_barge_in and gate is not None and not gate.open:
+                        onset_remaining = onset_deadline - time.monotonic()
+                        if onset_remaining <= 0:
+                            _LOGGER.debug("[turn=%s] silent follow-up expired", turn_id)
+                            return silent_success()
+                        remaining = min(remaining, onset_remaining)
                     if remaining <= 0:
                         _LOGGER.warning(
                             "[turn=%s] cancelling receive task after %.1fs without response activity",
@@ -1539,8 +1595,8 @@ class LiveModelSTT(SpeechToTextEntity):
                     return_exceptions=True,
                 )
                 response_audio_stream.finish()
-                if response_text_stream is not None:
-                    response_text_stream.finish()
+                if handoff_stream is not None:
+                    handoff_stream.finish()
                 _LOGGER.warning(
                     "[turn=%s] session tasks complete send_done=%s receive_done=%s audio_sent=%s replied=%s",
                     turn_id,
@@ -1552,7 +1608,6 @@ class LiveModelSTT(SpeechToTextEntity):
 
         response_text = "".join(text_response_parts)
         input_transcript = "".join(input_transcript_parts).strip()
-        all_audio_24k_len = audio_response_bytes
 
         if connection_closed and not first_audio.is_set() and not response_text:
             _LOGGER.warning(
@@ -1565,7 +1620,7 @@ class LiveModelSTT(SpeechToTextEntity):
             _LOGGER.warning(
                 "STT: live-model audio ready: text=%d chars, raw_audio=%d bytes",
                 len(response_text),
-                all_audio_24k_len,
+                audio_response_bytes,
             )
         else:
             _LOGGER.warning("STT: No audio response received from the live model")
@@ -1651,10 +1706,14 @@ class LiveModelSTT(SpeechToTextEntity):
             except asyncio.CancelledError:
                 result_future.set_result(SpeechResult(None, SpeechResultState.ERROR))
             except Exception as exc:  # noqa: BLE001
-                if user_message := self._api_error_message(exc):
-                    _report_api_error(
-                        self.hass, self.entry, self.integration_domain, user_message
-                    )
+                user_message = (
+                    str(exc) if isinstance(exc, BudgetExceeded) else self._api_error_message(exc)
+                )
+                if user_message:
+                    if not isinstance(exc, BudgetExceeded):
+                        _report_api_error(
+                            self.hass, self.entry, self.integration_domain, user_message
+                        )
                     entry_data = self.hass.data[self.integration_domain][
                         self.entry.entry_id
                     ]
@@ -1835,6 +1894,19 @@ class QwenRealtimeSTT(LiveModelSTT):
 
     async def _async_create_client(self, api_key: str) -> QwenRealtimeClient:
         return QwenRealtimeClient(async_get_clientsession(self.hass), api_key)
+
+
+class QwenChinaSTT(QwenRealtimeSTT):
+    """Stream native PCM audio through the China mainland Qwen endpoint."""
+
+    integration_name = "Qwen China"
+
+    async def _async_create_client(self, api_key: str) -> QwenRealtimeClient:
+        return QwenRealtimeClient(
+            async_get_clientsession(self.hass),
+            api_key,
+            url=QWEN_CN_REALTIME_URL,
+        )
 
 
 class NovaBedrockSTT(LiveModelSTT):

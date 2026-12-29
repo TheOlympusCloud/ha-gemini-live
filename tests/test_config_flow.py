@@ -15,6 +15,7 @@ from gemini_live.config_flow import (
     _strip_unsupported_settings,
 )
 from gemini_live.const import (
+    CONF_FOLLOW_UP_SENSITIVITY,
     CONF_AFFECTIVE_DIALOG,
     CONF_API_KEY,
     CONF_MODEL,
@@ -32,6 +33,7 @@ from gemini_live.const import (
     DEFAULT_THINKING_LEVEL,
     DEFAULT_SUPPORT_BARGE_IN,
     GEMINI_4_LIVE_MODEL,
+    GEMINI_LIVE_1_MODEL,
     PROVIDER_GEMINI,
     PROVIDER_OPENAI,
     PROVIDER_PERSONAPLEX,
@@ -59,6 +61,7 @@ def test_gemini_models_use_dropdown_and_include_extended_thinking() -> None:
     model_selector = _validator(schema, CONF_MODEL)
 
     assert model_selector.config["mode"] == "dropdown"
+    assert GEMINI_LIVE_1_MODEL in _available_models(schema)
     assert GEMINI_4_LIVE_MODEL in _available_models(schema)
     assert "gemini-3.8-live-extended-thinking" in _available_models(schema)
 
@@ -81,6 +84,23 @@ def test_search_grounding_is_a_gemini_preference() -> None:
     assert DEFAULT_SEARCH_GROUNDING is False
 
 
+@pytest.mark.parametrize("provider", [PROVIDER_GEMINI, PROVIDER_OPENAI])
+def test_adaptive_follow_up_options(provider):
+    schema = _provider_schema(provider)
+    values = {
+        CONF_API_KEY: "key",
+        CONF_MODEL: _available_models(schema)[0],
+        CONF_VOICE: _VALID_VOICE[provider],
+    }
+    assert schema(values)[CONF_FOLLOW_UP_SENSITIVITY] == "off"
+    options = _validator(schema, CONF_FOLLOW_UP_SENSITIVITY).config["options"]
+    assert [option["label"] for option in options] == ["High", "Normal", "Low", "Off"]
+    for sensitivity in ("high", "normal", "low", "off"):
+        current = {CONF_FOLLOW_UP_SENSITIVITY: sensitivity}
+        result = _provider_schema(provider, current)(values)
+        assert result[CONF_FOLLOW_UP_SENSITIVITY] == sensitivity
+
+
 def test_response_timeout_defaults_and_exposes_range() -> None:
     schema = _provider_schema(PROVIDER_GEMINI)
     result = schema(
@@ -91,7 +111,7 @@ def test_response_timeout_defaults_and_exposes_range() -> None:
         }
     )
 
-    assert result[CONF_RESPONSE_TIMEOUT] == DEFAULT_RESPONSE_TIMEOUT
+    assert result[CONF_RESPONSE_TIMEOUT] == DEFAULT_RESPONSE_TIMEOUT == 60
     timeout_selector = _validator(schema, CONF_RESPONSE_TIMEOUT)
     assert timeout_selector.config["min"] == 15
     assert timeout_selector.config["max"] == 120
@@ -229,6 +249,7 @@ def test_show_text_setting_is_removed() -> None:
 @pytest.mark.parametrize(
     ("model", "choices"),
     [
+        (GEMINI_LIVE_1_MODEL, ["minimal", "low", "medium", "high"]),
         (GEMINI_4_LIVE_MODEL, ["minimal", "low", "medium", "high"]),
         ("gemini-3.8-live-extended-thinking", [DEFAULT_THINKING_LEVEL, "medium", "high"]),
         ("gemini-3.8-live", []),
@@ -244,11 +265,11 @@ def test_thinking_levels_and_defaults_for_each_model(model, choices) -> None:
         assert schema({})[CONF_THINKING_LEVEL] == choices[0]
 
 
-async def test_switching_thinking_models_uses_the_new_models_default(monkeypatch) -> None:
+def _thinking_options_flow(monkeypatch, model):
     entry = SimpleNamespace(
         data={
             CONF_API_KEY: "key",
-            CONF_MODEL: "gemini-3.8-live-extended-thinking",
+            CONF_MODEL: model,
             CONF_THINKING_LEVEL: "high",
         },
         options={},
@@ -259,20 +280,41 @@ async def test_switching_thinking_models_uses_the_new_models_default(monkeypatch
     flow.hass = SimpleNamespace()
     flow.flow_id = "test"
     flow.handler = "test-entry"
+    return flow
 
-    form = await flow.async_step_init()
+
+@pytest.mark.parametrize(
+    "source,target",
+    [
+        (GEMINI_4_LIVE_MODEL, GEMINI_LIVE_1_MODEL),
+        (GEMINI_LIVE_1_MODEL, GEMINI_4_LIVE_MODEL),
+    ],
+)
+async def test_switching_minimal_thinking_models_preserves_level(
+    monkeypatch, source, target
+) -> None:
+    flow = _thinking_options_flow(monkeypatch, source)
+    form = await flow.async_step_model()
+    result = await flow.async_step_model(form["data_schema"]({CONF_MODEL: target}))
+    assert result["data"][CONF_MODEL] == target
+    assert result["data"][CONF_THINKING_LEVEL] == "high"
+
+
+async def test_switching_thinking_models_uses_the_new_models_default(monkeypatch) -> None:
+    flow = _thinking_options_flow(monkeypatch, "gemini-3.8-live-extended-thinking")
+    form = await flow.async_step_model()
     assert form["data_schema"]({})[CONF_THINKING_LEVEL] == "high"
-    form = await flow.async_step_init(
+    form = await flow.async_step_model(
         form["data_schema"]({CONF_MODEL: GEMINI_4_LIVE_MODEL})
     )
     assert form["data_schema"]({})[CONF_THINKING_LEVEL] == "minimal"
 
-    form = await flow.async_step_init(
+    form = await flow.async_step_model(
         form["data_schema"]({CONF_MODEL: "gemini-3.8-live-extended-thinking"})
     )
     assert form["data_schema"]({})[CONF_THINKING_LEVEL] == DEFAULT_THINKING_LEVEL
 
-    result = await flow.async_step_init(
+    result = await flow.async_step_model(
         form["data_schema"]({CONF_THINKING_LEVEL: "medium"})
     )
     assert result["data"][CONF_THINKING_LEVEL] == "medium"
@@ -379,12 +421,12 @@ async def test_options_can_reset_a_saved_speech_locale(monkeypatch) -> None:
     flow.hass = SimpleNamespace()
     flow.flow_id = "test"
     flow.handler = "test-entry"
-    form = await flow.async_step_init()
+    form = await flow.async_step_model()
     schema = form["data_schema"]
     assert schema({})[CONF_SPEECH_LANGUAGE] == "fr-CA"
 
     default_language = _validator(schema, CONF_SPEECH_LANGUAGE).config["options"][0]
-    result = await flow.async_step_init(
+    result = await flow.async_step_model(
         schema({CONF_SPEECH_LANGUAGE: default_language["value"]})
     )
     assert {**entry.data, **result["data"]}[CONF_SPEECH_LANGUAGE] == ""

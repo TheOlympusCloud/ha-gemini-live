@@ -4,6 +4,107 @@ All notable changes to Gemini Live for Home Assistant are documented here.
 
 ## Unreleased
 
+## 1.0.15
+
+### Clearer speech at the satellite’s playback rate
+
+Thanks to [@oerlich](https://github.com/oerlich), author of
+[PR #36](https://github.com/matt123p/ha-gemini-live/pull/36), for tracing
+the hiss on “s” sounds to aliasing, proposing a Kaiser-windowed filter and
+testing it on speakers.
+
+- Voice and typed replies now use the satellite’s preferred playback rate.
+  Matching PCM passes through unchanged.
+- A streaming polyphase filter handles every rate conversion, including
+  48 to 24 kHz and 44.1 to 16 kHz. It suppresses aliasing when downsampling
+  and keeps the filter history across audio chunks.
+- Barge-in clears pending audio from the interrupted reply and keeps the
+  same playback rate for the replacement speech or sound cue.
+
+### Voice entities
+
+- All providers fall back to “Text to speech” when Home Assistant cannot
+  find a translated engine name, so replies still play.
+- Moved Gemini voice discovery off Home Assistant’s event loop and fixed a
+  warning about how the integration registers the device manufacturer.
+- Grouped speech-to-text, text-to-speech and conversation entities with
+  their entry’s usage sensors. They now have translated names and retain
+  their existing unique IDs. Thanks to
+  [@Desmond-Dong](https://github.com/Desmond-Dong) for the entity naming
+  changes in [PR #34](https://github.com/matt123p/ha-gemini-live/pull/34).
+
+### Usage sensors and optional budgets
+
+Thanks to [@Desmond-Dong](https://github.com/Desmond-Dong) for proposing
+usage sensors and budget protection in
+[PR #33](https://github.com/matt123p/ha-gemini-live/pull/33).
+
+- Added diagnostic sensors for each integration entry. All providers share
+  request and connection counts, timing and budget status. Token sensors
+  appear when the provider reports usage.
+- Added optional daily and monthly limits, local cost estimates in Home
+  Assistant's currency and notifications at 80% and 100%. Changing the
+  model or API key preserves the budget.
+
+### Adaptive follow-up silence detection
+
+Thanks to [@gabotechs](https://github.com/gabotechs) for identifying why
+satellites could stay in “Thinking” after a silent follow-up and for proposing
+a microphone level check with buffered audio in
+[PR #31](https://github.com/matt123p/ha-gemini-live/pull/31).
+
+- Added **Follow-up sensitivity** with High, Normal, Low and Off (default).
+  The first command streams normally and sets the speech and background
+  levels used to filter follow-ups on the same device in that conversation.
+- The integration keeps 300 ms of audio before speech starts to preserve
+  the beginning of short replies. With barge-in enabled, filtered follow-ups
+  end silently after nine seconds if no speech is detected.
+
+### Follow-up listening, timeouts and memory use
+
+Thanks to [@imalleyesandears](https://github.com/imalleyesandears) for
+identifying the issues behind these three fixes and sharing their testing
+in [PR #27](https://github.com/matt123p/ha-gemini-live/pull/27).
+
+- Conditional follow-ups now count `keep_listening` calls made during a
+  spoken reply, even when response transcription is off.
+- Typed and voice requests now share the configured response inactivity
+  timeout. The default is 60 seconds. Saved settings are preserved.
+- Unclaimed conversation and TTS results expire after two minutes, even
+  when no new request arrives. Each integration entry keeps at most 20
+  pending results.
+
+### Qwen China and Chinese translations
+
+Thanks to [@Desmond-Dong](https://github.com/Desmond-Dong) for both changes
+in [PR #32](https://github.com/matt123p/ha-gemini-live/pull/32).
+
+- Added **Qwen China** as a new provider. It uses the China mainland Qwen
+  Omni Realtime endpoint (Beijing region) from the Alibaba Cloud console,
+  while the existing QwenCloud provider keeps using the international
+  endpoint. Models, voices, tool calling, barge-in, and transcripts work the
+  same on both. Existing Qwen entries are unaffected.
+
+- Added Simplified Chinese (`zh-Hans`) and Traditional Chinese (`zh-Hant`)
+  translations for the config flow, options flow, error messages, and repair
+  issues.
+
+### Other changes
+
+- Strengthened the prompt and `keep_listening` tool description for conditional
+  follow-ups. The assistant is now instructed to clarify ambiguous requests
+  and call `keep_listening` before speaking whenever it expects a reply.
+
+- Added Gemini Live 1 (`gemini-live-1`), Google's successor to Gemini 4 Live.
+  It shares Gemini 4 Live's **Minimal** (default), **Low**, **Medium**, and
+  **High** thinking levels, speech language or region choice, extended voice
+  library, and tool-call handling.
+  [@srwi](https://github.com/srwi) implemented support and added tests in
+  [PR #26](https://github.com/matt123p/ha-gemini-live/pull/26).
+  [@reefbarman](https://github.com/reefbarman) contributed the documentation
+  and tested on a Voice PE and Echo Dot 3 in
+  [PR #28](https://github.com/matt123p/ha-gemini-live/pull/28).
+
 - Replaced the AWS Bedrock SDK with a direct HTTP/2 client for Nova Sonic.
   Installing Gemini Live no longer downgrades the AWS CRT dependency used by
   LG ThinQ. Existing Nova credentials and model selections still work with

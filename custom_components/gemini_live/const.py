@@ -20,6 +20,8 @@ CONF_THINKING_LEVEL = "thinking_level"
 CONF_SUPPORT_BARGE_IN = "support_barge_in"
 CONF_AFFECTIVE_DIALOG = "affective_dialog"
 CONF_RESPONSE_TIMEOUT = "response_timeout"
+CONF_FOLLOW_UP_SENSITIVITY = "follow_up_sensitivity"
+DEFAULT_FOLLOW_UP_SENSITIVITY = "off"
 
 DEFAULT_MODEL = "gemini-3.1-flash-live-preview"
 DEFAULT_VOICE = "Puck"
@@ -32,13 +34,14 @@ DEFAULT_FOLLOW_UP_ONLY_AFTER_QUESTION = False
 DEFAULT_THINKING_LEVEL = "low"
 DEFAULT_SUPPORT_BARGE_IN = False
 DEFAULT_AFFECTIVE_DIALOG = False
-DEFAULT_RESPONSE_TIMEOUT = 30
+DEFAULT_RESPONSE_TIMEOUT = 60
 MIN_RESPONSE_TIMEOUT = 15
 MAX_RESPONSE_TIMEOUT = 120
 PROVIDER_GEMINI = "gemini"
 PROVIDER_OPENAI = "openai"
 PROVIDER_PERSONAPLEX = "personaplex"
 PROVIDER_QWEN = "qwen"
+PROVIDER_QWEN_CN = "qwen_cn"
 PROVIDER_NOVA = "nova"
 CONF_AWS_REGION = "aws_region"
 CONF_AWS_ACCESS_KEY_ID = "aws_access_key_id"
@@ -72,7 +75,10 @@ NOVA_SUPPORTED_LANGUAGES = [
     "de", "de-DE", "es", "es-US", "pt", "pt-BR", "hi", "hi-IN",
 ]
 CONF_TRANSCRIBE_QWEN = "transcribe_qwen"
+# International QwenCloud Omni Realtime endpoint.
 QWEN_REALTIME_URL = "wss://maas.qwencloudapi.com/api-ws/v1/realtime"
+# China mainland Qwen Omni Realtime endpoint (Alibaba Cloud, Beijing region).
+QWEN_CN_REALTIME_URL = "wss://cn-beijing.maas.qianwenaiapi.com/api-ws/v1/realtime"
 QWEN_DEFAULT_MODEL = "qwen3.8-omni-flash-realtime"
 QWEN_AVAILABLE_MODELS = [
     QWEN_DEFAULT_MODEL,
@@ -143,9 +149,11 @@ ELEVENLABS_SYSTEM_INSTRUCTION = (
     "questions unless you need information to complete the request."
 )
 
+GEMINI_LIVE_1_MODEL = "gemini-live-1"
 GEMINI_4_LIVE_MODEL = "gemini-4-live"
 EXTENDED_THINKING_MODEL = "gemini-3.8-live-extended-thinking"
 AVAILABLE_MODELS = [
+    GEMINI_LIVE_1_MODEL,
     GEMINI_4_LIVE_MODEL,
     "gemini-3.8-live",
     EXTENDED_THINKING_MODEL,
@@ -153,11 +161,22 @@ AVAILABLE_MODELS = [
     "gemini-2.5-flash-native-audio-preview-12-2025",
 ]
 
+EXTENDED_VOICES_MODELS = {
+    GEMINI_LIVE_1_MODEL,
+    GEMINI_4_LIVE_MODEL,
+}
+
+MINIMAL_THINKING_MODELS = {
+    GEMINI_LIVE_1_MODEL,
+    GEMINI_4_LIVE_MODEL,
+}
+
 THINKING_LEVELS = ["low", "medium", "high"]
-GEMINI_4_DEFAULT_THINKING_LEVEL = "minimal"
-GEMINI_4_THINKING_LEVELS = [GEMINI_4_DEFAULT_THINKING_LEVEL, *THINKING_LEVELS]
+MINIMAL_THINKING_LEVEL = "minimal"
+THINKING_LEVELS_WITH_MINIMAL = [MINIMAL_THINKING_LEVEL, *THINKING_LEVELS]
 
 SPEECH_LANGUAGE_MODELS = {
+    GEMINI_LIVE_1_MODEL,
     GEMINI_4_LIVE_MODEL,
     "gemini-3.8-live",
     EXTENDED_THINKING_MODEL,
@@ -166,7 +185,7 @@ SPEECH_LANGUAGE_MODELS = {
 
 def supports_thinking_level(model: str | None) -> bool:
     """Return whether a model exposes configurable background reasoning."""
-    return model in (GEMINI_4_LIVE_MODEL, EXTENDED_THINKING_MODEL)
+    return model in MINIMAL_THINKING_MODELS or model == EXTENDED_THINKING_MODEL
 
 
 # Model generations that expose the affective-dialog setting. Affective

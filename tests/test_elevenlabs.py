@@ -198,10 +198,22 @@ async def test_configure_overrides_prompt_model_and_voice():
     assert session.is_open
 
 
+async def test_alternate_pcm_output_rate():
+    metadata = json.loads(json.dumps(METADATA))
+    metadata["conversation_initiation_metadata_event"]["agent_output_audio_format"] = (
+        "pcm_44100"
+    )
+    session = ElevenLabsAgentsSession(
+        Socket([metadata, audio(b"pcm", "Ok."), agent_response("Ok.")])
+    )
+    await session.async_configure(config())
+    assert [e.audio_sample_rate for e in await collect(session) if e.audio] == [44100]
+
+
 async def test_configure_rejects_an_agent_with_other_audio_formats():
     metadata = json.loads(json.dumps(METADATA))
     metadata["conversation_initiation_metadata_event"]["agent_output_audio_format"] = (
-        "pcm_16000"
+        "ulaw_8000"
     )
     session = ElevenLabsAgentsSession(Socket([metadata]))
     with pytest.raises(ElevenLabsAgentsError, match="reconfigure"):
@@ -705,6 +717,7 @@ async def test_removing_an_entry_deletes_its_agent_and_tools(monkeypatch):
         calls.append(("agent", agent_id))
 
     monkeypatch.setattr(gemini_live, "_elevenlabs_store", lambda hass, entry_id: Store())
+    monkeypatch.setattr(gemini_live, "usage_store", lambda *_: AsyncMock())
     monkeypatch.setattr(gemini_live, "async_delete_tools", delete_tools)
     monkeypatch.setattr(gemini_live, "async_delete_agent", delete_agent)
     monkeypatch.setattr(gemini_live, "async_get_clientsession", lambda hass: "http")
@@ -764,6 +777,7 @@ async def test_entry_removal_reports_failures_and_preserves_cache(
         data={CONF_PROVIDER: PROVIDER_ELEVENLABS, CONF_API_KEY: "key",
               CONF_ELEVENLABS_AGENT_ID: "agent_1"},
     )
+    monkeypatch.setattr(gemini_live, "usage_store", lambda *_: AsyncMock())
     await gemini_live.async_remove_entry(SimpleNamespace(), entry)
     assert [(m, p) for m, p, *_ in http.calls] == [
         ("delete", "/v1/convai/agents/agent_1"),
@@ -959,16 +973,21 @@ async def test_unloading_flushes_the_tool_cache(monkeypatch):
             saved.append(dict(data))
 
     class Manager:
+        meter = SimpleNamespace(store=AsyncMock(), data={})
+
         async def async_close_all(self):
             pass
 
     cache = {"tools": {"a": {"id": "tool_1"}}}
+    turns = gemini_live.TurnStore()
+    turns.add_audio("pending", b"audio")
     entry = SimpleNamespace(entry_id="el")
     hass = SimpleNamespace(
         data={
             "gemini_live": {
                 "el": {
                     "session_manager": Manager(),
+                    "turn_store": turns,
                     "elevenlabs_cache": cache,
                     "elevenlabs_cache_store": Store(),
                 }
@@ -977,6 +996,7 @@ async def test_unloading_flushes_the_tool_cache(monkeypatch):
         config_entries=SimpleNamespace(async_unload_platforms=AsyncMock(return_value=True)),
     )
     assert await gemini_live.async_unload_entry(hass, entry)
+    assert turns.take_audio("pending") is None
     assert saved == [cache]
 
 

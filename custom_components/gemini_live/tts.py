@@ -20,19 +20,19 @@ from homeassistant.components.tts.entity import TTSAudioRequest, TTSAudioRespons
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.entity import EntityDescription
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .compat import supports_tts_interruption
 from .const import (
     CONF_PROVIDER,
-    CONF_ENABLE_SOUND_RESPONSES,
     CONF_SUPPORT_BARGE_IN,
-    DEFAULT_ENABLE_SOUND_RESPONSES,
     DOMAIN,
     GEMINI_TURN_STORE_KEY,
     PROVIDER_GEMINI,
     PROVIDER_OPENAI,
     PROVIDER_QWEN,
+    PROVIDER_QWEN_CN,
     PROVIDER_NOVA,
     PROVIDER_ELEVENLABS,
     ELEVENLABS_SUPPORTED_LANGUAGES,
@@ -40,11 +40,34 @@ from .const import (
     NOVA_SUPPORTED_LANGUAGES,
     SUPPORTED_LANGUAGES,
 )
+from .device import entry_device_info
 from .runtime import AudioStream
-from .utils import pcm_to_wav, streaming_wav_header
+from .utils import PCMStreamResampler, pcm_to_wav, streaming_wav_header
 
-# Live providers produce 24 kHz, 16-bit mono PCM.
-NATIVE_AUDIO_SAMPLE_RATE = 24000
+
+def _preferred_rate(options: dict[str, Any]) -> int | None:
+    """Read the satellite playback rate, independently of its microphone."""
+    value = options.get(ATTR_PREFERRED_SAMPLE_RATE)
+    if value is None:
+        return None
+    digits = str(value)
+    if not (4 <= len(digits) <= 6 and digits.isdecimal() and 1000 <= int(digits) <= 384000):
+        raise HomeAssistantError("Invalid preferred playback sample rate")
+    return int(digits)
+
+
+def _playback_wav(data: bytes, rate: int | None) -> bytes:
+    """Adapt cached mono PCM or a bundled sound cue to the requested rate."""
+    if rate is None:
+        return data
+    with wave.open(io.BytesIO(data), "rb") as wav:
+        source = wav.getframerate()
+        if rate == source:
+            return data
+        pcm = wav.readframes(wav.getnframes())
+    stream = PCMStreamResampler(rate)
+    return pcm_to_wav(stream.process(pcm, source) + stream.flush(), rate)
+
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -60,6 +83,7 @@ async def async_setup_entry(
     entity_class = {
         PROVIDER_OPENAI: GPTRealtimeTTS,
         PROVIDER_QWEN: QwenRealtimeTTS,
+        PROVIDER_QWEN_CN: QwenChinaTTS,
         PROVIDER_NOVA: NovaBedrockTTS,
         PROVIDER_ELEVENLABS: ElevenLabsAgentsTTS,
     }.get(provider, GeminiLiveTTS)
@@ -80,6 +104,14 @@ class GeminiLiveTTS(TextToSpeechEntity):
     """
 
     _attr_should_poll = False
+    # Core refuses to stream from an unnamed engine. A description supplies a
+    # fallback only when the platform has no translation for this entity.
+    entity_description = EntityDescription(
+        key="live_tts",
+        has_entity_name=True,
+        translation_key="live_tts",
+        name="Text to speech",
+    )
     integration_domain = DOMAIN
     integration_name = "Gemini Live"
     turn_store_key = GEMINI_TURN_STORE_KEY
@@ -92,11 +124,7 @@ class GeminiLiveTTS(TextToSpeechEntity):
         self._support_barge_in = bool(
             config.get(CONF_SUPPORT_BARGE_IN, False)
         ) and supports_tts_interruption()
-        # Must match the STT stream: see native_rate_output in stt.py.
-        self._native_rate_output = not self._support_barge_in and not bool(
-            config.get(CONF_ENABLE_SOUND_RESPONSES, DEFAULT_ENABLE_SOUND_RESPONSES)
-        )
-        self._attr_name = self.integration_name
+        self._attr_device_info = entry_device_info(entry, self.integration_name)
         self._attr_unique_id = f"{entry.entry_id}_tts"
 
     @property
@@ -144,31 +172,32 @@ class GeminiLiveTTS(TextToSpeechEntity):
             len(audio) if isinstance(audio, bytes) else type(audio).__name__,
         )
         if isinstance(audio, bytes):
-            return "wav", audio
+            return "wav", _playback_wav(audio, _preferred_rate(options or {}))
 
         _LOGGER.debug(
             "TTS: No cached audio found; returning silence so the pipeline can finish."
         )
 
-        return "wav", self._get_dummy_wav()
+        return "wav", _playback_wav(self._get_dummy_wav(), _preferred_rate(options or {}))
 
     async def async_stream_tts_audio(
         self,
         request: TTSAudioRequest,
     ) -> TTSAudioResponse:
         """Stream the live model's native audio response as it arrives."""
+        options = getattr(request, "options", None) or {}
+        preferred_rate = _preferred_rate(options)
         if self._support_barge_in:
             native_options = {
                 ATTR_PREFERRED_FORMAT: "wav",
-                ATTR_PREFERRED_SAMPLE_RATE: 16000,
                 ATTR_PREFERRED_SAMPLE_CHANNELS: 1,
                 ATTR_PREFERRED_SAMPLE_BYTES: 2,
             }
             for option, native_value in native_options.items():
-                value = request.options.get(option, native_value)
+                value = options.get(option, native_value)
                 if str(value) != str(native_value):
                     raise HomeAssistantError(
-                        "Barge-in requires 16 kHz, mono, 16-bit PCM WAV playback"
+                        "Barge-in requires mono, 16-bit PCM WAV playback"
                     )
         entry_data = self.hass.data[self.integration_domain][self.entry.entry_id]
         turn_store = entry_data[self.turn_store_key]
@@ -206,10 +235,12 @@ class GeminiLiveTTS(TextToSpeechEntity):
                         on_audio_interrupt
                     )
                 try:
-                    yield streaming_wav_header(
-                        NATIVE_AUDIO_SAMPLE_RATE if self._native_rate_output else 16000
+                    # Keep a single WAV rate through interruptions and replacements.
+                    rate = preferred_rate or (
+                        16000 if self._support_barge_in else audio.sample_rate or 24000
                     )
-                    async with aclosing(audio.async_chunks()) as chunks:
+                    yield streaming_wav_header(rate)
+                    async with aclosing(audio.async_chunks(rate)) as chunks:
                         async for chunk in chunks:
                             yield chunk
                 finally:
@@ -219,7 +250,7 @@ class GeminiLiveTTS(TextToSpeechEntity):
                     with suppress(asyncio.CancelledError):
                         await drain_task
                 return
-            buffered_audio = audio or self._get_dummy_wav()
+            buffered_audio = _playback_wav(audio or self._get_dummy_wav(), preferred_rate)
             if self._support_barge_in:
                 with wave.open(io.BytesIO(buffered_audio), "rb") as wav:
                     header = streaming_wav_header(wav.getframerate())
@@ -255,6 +286,12 @@ class QwenRealtimeTTS(GeminiLiveTTS):
     integration_name = "Qwen Realtime"
 
     supported_language_codes = QWEN_SUPPORTED_LANGUAGES
+
+
+class QwenChinaTTS(QwenRealtimeTTS):
+    """Play native audio from the China mainland Qwen endpoint."""
+
+    integration_name = "Qwen China"
 
 
 class NovaBedrockTTS(GeminiLiveTTS):

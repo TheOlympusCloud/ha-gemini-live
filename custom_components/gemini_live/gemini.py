@@ -5,21 +5,36 @@ from __future__ import annotations
 import asyncio
 import codecs
 import json
+import re
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
+from time import monotonic
 from typing import Any
 
 from .const import (
     DEFAULT_THINKING_LEVEL,
     DEFAULT_VOICE,
     EXTENDED_THINKING_MODEL,
+    EXTENDED_VOICES_MODELS,
     GEMINI_4_LIVE_MODEL,
+    GEMINI_LIVE_1_MODEL,
+    MINIMAL_THINKING_MODELS,
     SPEECH_LANGUAGE_MODELS,
     THINKING_LEVELS,
     supports_affective_dialog,
 )
 from .live import LiveConfig, LiveEvent, LiveTool, LiveToolCall, LiveToolResponse
+from .usage import gemini_usage
+
+
+def _pcm_rate(mime_type: str | None) -> int | None:
+    """Read the PCM rate when supplied, ignoring malformed metadata."""
+    match = re.search(r';\s*rate\s*=\s*"?(\d{1,6})"?\s*(?:;|$)', mime_type or "", re.I)
+    if match and 1000 <= (rate := int(match[1])) <= 384000:
+        return rate
+    return None
+
 
 _SUPPORTED_SCHEMA_KEYS = {
     "type",
@@ -37,7 +52,11 @@ _SUPPORTED_SCHEMA_KEYS = {
 # Model generations whose default function-calling mode is asynchronous
 # (NON_BLOCKING). Opt into BLOCKING for fast sessions. Background thinking
 # requires NON_BLOCKING declarations and uses a separate interaction lifecycle.
-_ASYNC_FUNCTION_CALLING_MODEL_PREFIXES = ("gemini-3.8", GEMINI_4_LIVE_MODEL)
+_ASYNC_FUNCTION_CALLING_MODEL_PREFIXES = (
+    "gemini-3.8",
+    GEMINI_4_LIVE_MODEL,
+    GEMINI_LIVE_1_MODEL,
+)
 
 
 def _uses_async_function_calling(model: str | None) -> bool:
@@ -83,33 +102,44 @@ class GeminiVoice:
         )
 
 
+_VOICE_CATALOG_TIMEOUT = 15
+
+
 async def async_list_gemini_voices(hass: Any, api_key: str) -> list[GeminiVoice]:
+    """Keep the SDK's lazy imports during voice discovery off the HA loop."""
+    async with asyncio.timeout(_VOICE_CATALOG_TIMEOUT):
+        return await hass.async_add_executor_job(_list_gemini_voices, api_key)
+
+
+def _list_gemini_voices(api_key: str) -> list[GeminiVoice]:
     """Fetch all pages of prebuilt voices with the configured Gemini key."""
     from google import genai  # noqa: PLC0415
 
-    client = await hass.async_add_executor_job(
-        lambda: genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
-    )
+    deadline = monotonic() + _VOICE_CATALOG_TIMEOUT
     voices: dict[str, GeminiVoice] = {}
     page_token = None
-    try:
-        async with client.aio as api, asyncio.timeout(15):
-            while True:
-                page = await api.voices.list(
-                    type_=["prebuilt"], page_size=1000, page_token=page_token
-                )
-                for voice in page.voices or []:
-                    if voice.id:
-                        voices[voice.id] = GeminiVoice(
-                            voice.id,
-                            voice.display_name or voice.id,
-                            voice.language_code or "",
-                        )
-                page_token = page.next_page_token
-                if not page_token:
-                    break
-    finally:
-        await hass.async_add_executor_job(client.close)
+    with genai.Client(api_key=api_key, http_options={"api_version": "v1beta"}) as client:
+        while True:
+            # Cancelling the executor future cannot stop a blocking HTTP call.
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            page = client.voices.list(
+                type_=["prebuilt"],
+                page_size=1000,
+                page_token=page_token,
+                timeout=remaining,
+            )
+            for voice in page.voices or []:
+                if voice.id:
+                    voices[voice.id] = GeminiVoice(
+                        voice.id,
+                        voice.display_name or voice.id,
+                        voice.language_code or "",
+                    )
+            page_token = page.next_page_token
+            if not page_token:
+                break
     return sorted(voices.values(), key=lambda voice: (voice.name.casefold(), voice.id))
 
 
@@ -133,7 +163,8 @@ class _GeminiConnect:
         self._support_barge_in = config.support_barge_in
         self._tool_parameters = {tool.name: tool.parameters for tool in config.tools}
         self._gemini_4_thinking = (
-            config.model == GEMINI_4_LIVE_MODEL and "thinking_config" in session_config
+            config.model in MINIMAL_THINKING_MODELS
+            and "thinking_config" in session_config
         )
         self._extended_thinking = (
             config.model == EXTENDED_THINKING_MODEL or self._gemini_4_thinking
@@ -249,6 +280,8 @@ class GeminiLiveSession:
             interrupted_turn = False
             receive_next_turn = False
             async for response in self._session.receive():
+                if metadata := getattr(response, "usage_metadata", None):
+                    yield gemini_usage(metadata)
                 status = _interaction_status(response)
                 became_idle = False
                 if self._gemini_4_thinking:
@@ -284,7 +317,12 @@ class GeminiLiveSession:
                             if part.text:
                                 yield LiveEvent(text=part.text)
                             if part.inline_data and part.inline_data.data:
-                                yield LiveEvent(audio=part.inline_data.data)
+                                yield LiveEvent(
+                                    audio=part.inline_data.data,
+                                    audio_sample_rate=_pcm_rate(
+                                        getattr(part.inline_data, "mime_type", None)
+                                    ),
+                                )
                     if content.output_transcription and content.output_transcription.text:
                         yield LiveEvent(
                             output_transcript=content.output_transcription.text
@@ -331,7 +369,7 @@ class GeminiLiveSession:
 
 def _gemini_config(config: LiveConfig) -> dict[str, Any]:
     voice_config: dict[str, Any]
-    if config.use_extended_voices and config.model == GEMINI_4_LIVE_MODEL:
+    if config.use_extended_voices and config.model in EXTENDED_VOICES_MODELS:
         voice_config = {"voice": config.voice}
     else:
         voice = DEFAULT_VOICE if config.use_extended_voices else config.voice
@@ -386,7 +424,8 @@ def _gemini_config(config: LiveConfig) -> dict[str, Any]:
             "thinking_level": config.thinking_level or DEFAULT_THINKING_LEVEL
         }
     elif (
-        config.model == GEMINI_4_LIVE_MODEL and config.thinking_level in THINKING_LEVELS
+        config.model in MINIMAL_THINKING_MODELS
+        and config.thinking_level in THINKING_LEVELS
     ):
         result["thinking_config"] = {"thinking_level": config.thinking_level}
     if config.search_grounding:

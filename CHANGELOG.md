@@ -4,6 +4,13 @@ All notable changes to Gemini Live for Home Assistant are documented here.
 
 ## Unreleased
 
+## 1.0.15.1
+
+- Kept the 1.0.14.1 fixes for free-form object parameters and `null` in lists
+  of allowed values. Both also apply to Gemini Live 1.
+- Typed conversations now use the inactivity timeout from 1.0.15, which
+  replaces the 1.0.14.1 limit on the whole turn.
+
 ## 1.0.15
 
 ### Clearer speech at the satellite’s playback rate
@@ -110,6 +117,18 @@ in [PR #32](https://github.com/matt123p/ha-gemini-live/pull/32).
   LG ThinQ. Existing Nova credentials and model selections still work with
   the same Bedrock endpoint.
   [Issue #25](https://github.com/matt123p/ha-gemini-live/issues/25)
+
+## 1.0.14.1
+
+- Fixed Gemini tools with a free-form object parameter (for example a service
+  call's `data` or an automation's `config`) receiving `{"json": "<text>"}`
+  instead of the object. The JSON text is now decoded before the tool runs, at
+  any depth; text that is not a JSON object is passed on unchanged.
+- Fixed the Gemini session failing to open when a tool's string parameter lists
+  `null` among its allowed values; `null` is now declared as nullable.
+- Fixed typed conversations giving up after a fixed 30 seconds; they now wait
+  for the configured response timeout, so requests with several tool calls can
+  finish.
 
 ## 1.0.14
 

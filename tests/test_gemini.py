@@ -665,7 +665,8 @@ async def test_barge_in_listener_waits_after_normal_completion_and_can_be_cancel
     assert task.cancelled()
 
 
-def test_gemini_schema_moves_null_out_of_string_enum():
+@pytest.mark.parametrize("model", ["gemini-4-live", "gemini-live-1"])
+def test_gemini_schema_moves_null_out_of_string_enum(model):
     tool = LiveTool(
         "t",
         "d",
@@ -680,7 +681,9 @@ def test_gemini_schema_moves_null_out_of_string_enum():
         },
     )
 
-    config = types.LiveConnectConfig(**_gemini_config(_make_config(tools=[tool])))
+    config = types.LiveConnectConfig(
+        **_gemini_config(_make_config(model=model, tools=[tool]))
+    )
 
     schema = config.tools[0].function_declarations[0].parameters.properties[
         "disabled_by"
@@ -692,13 +695,13 @@ def test_gemini_schema_moves_null_out_of_string_enum():
 _FREE_FORM = {"type": "object", "additionalProperties": True}
 
 
-async def _tool_call_arguments(parameters, args):
+async def _tool_call_arguments(parameters, args, **options):
     function_call = SimpleNamespace(name="tool", id="call-1", args=args)
     response = _sdk_response()
     response.tool_call = SimpleNamespace(function_calls=[function_call])
     sdk_session = _FakeSDKSession([response])
     client = GeminiLiveClient(_FakeSDKClient(sdk_session))
-    config = _make_config(tools=[LiveTool("tool", "d", parameters)])
+    config = _make_config(tools=[LiveTool("tool", "d", parameters)], **options)
     async with client.connect(config) as session:
         events = await _collect(session)
     return events[0].tool_calls[0].arguments
@@ -742,6 +745,18 @@ async def _tool_call_arguments(parameters, args):
 )
 async def test_gemini_unwraps_free_form_object_arguments(parameters, args, expected):
     assert await _tool_call_arguments(parameters, args) == expected
+
+
+@pytest.mark.parametrize("thinking_level", ["minimal", "high"])
+async def test_gemini_live_1_unwraps_free_form_object_arguments(thinking_level):
+    arguments = await _tool_call_arguments(
+        {"type": "object", "properties": {"config": _FREE_FORM}},
+        {"config": {"json": '{"alias": "Test"}'}},
+        model="gemini-live-1",
+        thinking_level=thinking_level,
+    )
+
+    assert arguments == {"config": {"alias": "Test"}}
 
 
 async def test_gemini_unwrapped_json_keeps_its_escaped_quotes():
